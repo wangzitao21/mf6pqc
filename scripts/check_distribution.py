@@ -49,12 +49,16 @@ def check_distribution(directory: Path) -> None:
         root = Path(__file__).resolve().parents[1]
         for folder in ("examples", "scripts", "tests"):
             for path in (root / folder).rglob("*"):
-                if path.is_file() and not is_documentation(path.relative_to(root).as_posix()) and not {
-                    "output",
-                    "simulation",
-                    "__pycache__",
-                    ".ipynb_checkpoints",
-                }.intersection(path.relative_to(root).parts):
+                if (
+                    path.is_file()
+                    and not is_documentation(path.relative_to(root).as_posix())
+                    and not {
+                        "output",
+                        "simulation",
+                        "__pycache__",
+                        ".ipynb_checkpoints",
+                    }.intersection(path.relative_to(root).parts)
+                ):
                     required.add(path.relative_to(root).as_posix())
         if missing := required - members.keys():
             raise AssertionError(f"Source archive is missing {sorted(missing)}")

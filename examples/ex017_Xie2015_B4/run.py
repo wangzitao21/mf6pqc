@@ -242,9 +242,7 @@ def main():
         update_selected_output(sim)
         sim.results[0] = sim.selected_output
         initial = initial.ravel()
-        lines = ["KINETICS_MODIFY 0"] + [
-            f"-component {name}\n-m 0" for name in MINERALS
-        ]
+        lines = ["KINETICS_MODIFY 0"] + [f"-component {name}\n-m 0" for name in MINERALS]
         sim.phreeqc_rm.RunString(True, False, False, "\n".join(lines) + "\nEND\n")
         sim.phreeqc_rm.SetTimeStep(0)
         sim.phreeqc_rm.RunCells()
