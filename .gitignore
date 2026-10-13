@@ -2,6 +2,7 @@
 /cases/
 /bin/
 /.release-checks/
+/.vscode/
 
 # Python environments and caches
 .venv*/

@@ -54,7 +54,7 @@ flowchart LR
 
 | Capability                | Description                                                                                                                                                              |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Coupling algorithms       | SNIA, SIA, and Strang splitting; supports comparisons of accuracy, iteration counts, and computational cost                                                              |
+| Coupling algorithms       | SNIA, Strang, and SIA splitting; supports comparisons of accuracy, iteration counts, and computational cost                                                              |
 | Geochemical processes     | Uses PhreeqcRM to manage PHREEQC solutions, equilibrium phases, kinetics, and other supported reaction entities                                                          |
 | Density feedback          | Passes solution density calculated by the geochemical model to the MODFLOW 6 density-coupling pathway                                                                    |
 | Medium evolution          | Updates porosity based on changes in mineral volume and, when configured, updates hydraulic conductivity and diffusion coefficients                                      |
