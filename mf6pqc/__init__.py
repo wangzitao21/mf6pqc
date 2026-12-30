@@ -16,6 +16,7 @@ from mf6pqc.coupling.common import CouplingHooks
 from mf6pqc.kinetics import ImplicitOptions, KineticReaction, KineticState
 from mf6pqc.mf6pqc import MF6PQC, mf6pqc
 from mf6pqc.parallel import ProcessBackendFactory
+from mf6pqc.storage import PorosityStorageUpdater, StorageUpdater
 from mf6pqc.types import ArrayLike
 
 __all__ = [
@@ -33,8 +34,10 @@ __all__ = [
     "KineticReaction",
     "KineticState",
     "OutputOptions",
+    "PorosityStorageUpdater",
     "ProcessBackendFactory",
     "SIAOptions",
     "SimulationConfig",
+    "StorageUpdater",
     "mf6pqc",
 ]

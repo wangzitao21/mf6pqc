@@ -83,17 +83,21 @@ def update_diffc(new_porosity: np.ndarray, d0: np.ndarray) -> np.ndarray:
     return np.cbrt(porosity) * free_water
 
 
-def get_calculated_density(sim) -> np.ndarray:
+def get_calculated_density(sim, *, selected=None, dry=None, previous=None) -> np.ndarray:
     """Return the configured chemistry density field in kg/m3."""
     if sim.use_phreeqc_calculated_density:
         density = np.asarray(sim.phreeqc_rm.GetDensityCalculated(), dtype=float)
     else:
         row = getattr(getattr(sim, "chemistry", None), "density_row", -1)
-        density = np.asarray(sim.selected_output[row], dtype=float)
+        density = np.asarray(
+            (sim.selected_output if selected is None else selected)[row], dtype=float
+        )
     density = density.ravel()
     if density.size != sim.nxyz:
         raise BackendError(f"Chemistry density has {density.size} cells; expected {sim.nxyz}")
     density = density * DENSITY_SCALE
+    if dry is not None:
+        density[dry] = previous[dry]
     if not np.all(np.isfinite(density)) or np.any(density <= 0.0):
         raise CouplingError("Chemistry produced non-positive or non-finite density")
     return density

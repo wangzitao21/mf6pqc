@@ -80,12 +80,16 @@ def build_model(
     reference_density: float,
     split_x: float,
     mf6_executable: str | Path | None = None,
+    transport_tolerance: float = 1e-6,
+    sia: bool = False,
 ) -> flopy.mf6.MFSimulation:
     """Build and write the MODFLOW 6 inputs and return the unrun simulation."""
     workspace = Path(workspace).expanduser().resolve()
     species = list(species)
     if len(set(species)) != len(species):
         raise ValueError("Component names must be unique")
+    if not np.isfinite(transport_tolerance) or transport_tolerance <= 0:
+        raise ValueError("Transport tolerance must be finite and positive")
     nxyz = grid.nxyz
     initial_fields = dict(
         zip(species, np.asarray(initial_concentrations).reshape(len(species), nxyz), strict=True)
@@ -110,11 +114,13 @@ def build_model(
         pname="flow_ims",
         print_option="NONE",
         complexity="MODERATE",
-        outer_dvclose=0.0001,
-        outer_maximum=100,
+        # A loose head solve can make successive BUY trials alternate
+        # between different flow fields despite small changes in density.
+        outer_dvclose=1e-11 if sia else 1e-4,
+        outer_maximum=200 if sia else 100,
         inner_maximum=500,
-        inner_dvclose=1e-06,
-        rcloserecord=1e-06,
+        inner_dvclose=1e-12 if sia else 1e-6,
+        rcloserecord=1e-11 if sia else 1e-6,
         linear_acceleration="BICGSTAB",
         relaxation_factor=0.97,
         filename="flow.ims",
@@ -182,6 +188,8 @@ def build_model(
             for kper, steps in time_config.snapshot_steps_by_period.items()
         },
     )
+    if sia:
+        reaction_sources = [(cell, 0.0) for cell in np.ndindex(grid.nlay, grid.nrow, grid.ncol)]
     for species_name, concentration in initial_fields.items():
         gwt_name = get_gwt_model_name(species_name)
         gwt = flopy.mf6.ModflowGwt(
@@ -190,11 +198,11 @@ def build_model(
         transport_ims = flopy.mf6.ModflowIms(
             simulation,
             print_option="NONE",
-            outer_dvclose=1e-06,
+            outer_dvclose=transport_tolerance,
             outer_maximum=100,
             inner_maximum=200,
-            inner_dvclose=1e-07,
-            rcloserecord=1e-06,
+            inner_dvclose=transport_tolerance / 10,
+            rcloserecord=transport_tolerance,
             linear_acceleration="BICGSTAB",
             relaxation_factor=0.97,
             filename=f"{gwt_name}.ims",
@@ -214,22 +222,22 @@ def build_model(
             filename=f"{gwt_name}.dsp",
         )
         flopy.mf6.ModflowGwtmst(gwt, porosity=porosity, filename=f"{gwt_name}.mst")
-        flopy.mf6.ModflowGwtsrc(
-            gwt,
-            pname="SRC",
-            maxbound=grid.nxyz,
-            stress_period_data={
-                0: [((k, 0, j), 0.0) for k in range(grid.nlay) for j in range(grid.ncol)]
-            },
-            filename=f"{gwt_name}.src",
-        )
+        if sia:
+            # Only the iterated reaction source goes here. Evaporation
+            # continues to use SSM, including the H2O exception below.
+            flopy.mf6.ModflowGwtsrc(
+                gwt, pname="SRC", maxbound=nxyz, stress_period_data={0: reaction_sources}
+            )
+        # Negative RCH withdraws water. Only the explicit solvent component
+        # follows that water out. For solutes the withdrawal concentration is 0.
+        evaporation_type = "AUX" if species_name == "H2O" else "AUXMIXED"
         flopy.mf6.ModflowGwtssm(
             gwt,
             pname=f"{species_name}_SSM",
             sources=[
                 ("HEAD_REFERENCE", "AUX", species_name),
                 ("RECHARGE", "AUX", species_name),
-                ("EVAPORATION", "AUX", species_name),
+                ("EVAPORATION", evaporation_type, species_name),
             ],
             filename=f"{gwt_name}.ssm",
         )

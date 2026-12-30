@@ -12,20 +12,13 @@ sys.path.insert(0, str(CASE_DIR.parents[1]))
 import numpy as np
 
 from examples.ex009_PHT3D_09.modflow_model import build_model
+from examples.example_utils import modflow_paths
 from mf6pqc import MF6PQC, BackendPaths, CellFields, ProcessBackendFactory, SimulationConfig
 
 INPUT_DIR = CASE_DIR / "input_data"
 WORKSPACE = CASE_DIR / "simulation"
 OUTPUT_DIR = CASE_DIR / "output"
-MODFLOW_LIBRARY = Path(
-    os.environ.get(
-        "MF6PQC_LIBMF6",
-        CASE_DIR.parents[1]
-        / "bin"
-        / "mf6.8.0"
-        / {"win32": "libmf6.dll", "darwin": "libmf6.dylib"}.get(sys.platform, "libmf6.so"),
-    )
-)
+MODFLOW_LIBRARY, MODFLOW_EXECUTABLE = modflow_paths()
 
 NLAY = 1
 NROW = 31
@@ -72,6 +65,7 @@ def main() -> None:
         initial_concentrations = simulator.setup(ic_map=ic_mapping)
         species = simulator.get_components()
         build_model(
+            mf6_executable=MODFLOW_EXECUTABLE,
             workspace=WORKSPACE,
             species=species,
             initial_concentrations=initial_concentrations,

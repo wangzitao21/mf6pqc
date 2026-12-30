@@ -13,6 +13,7 @@ from mf6pqc.utils import get_gwt_model_name
 
 def build_model(
     *,
+    advection: str = "UPSTREAM",
     workspace: str | Path,
     species: list[str],
     initial_concentrations: np.ndarray,
@@ -160,7 +161,7 @@ def build_model(
         grid_class = flopy.mf6.ModflowGwtdis
         grid_class(gwt, pname="dis", idomain=1, filename=f"{gwt_name}.dis", **discretization)
         flopy.mf6.ModflowGwtic(gwt, strt=concentration, filename=f"{gwt_name}.ic")
-        flopy.mf6.ModflowGwtadv(gwt, scheme="UPSTREAM", filename=f"{gwt_name}.adv")
+        flopy.mf6.ModflowGwtadv(gwt, scheme=advection, filename=f"{gwt_name}.adv")
         flopy.mf6.ModflowGwtdsp(
             gwt, xt3d_off=True, alh=alh, ath1=ath1, diffc=diffc, filename=f"{gwt_name}.dsp"
         )

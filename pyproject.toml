@@ -47,10 +47,10 @@ examples = [
   "flopy>=3.9,<4",
   "pandas>=2.0,<3",
   "matplotlib>=3.7,<4",
+  "contourpy>=1.0.1,<2",
+  "pillow>=9.1",
   "seaborn>=0.12,<1",
   "gstools>=1.6,<2",
-  "jupyterlab>=4,<5",
-  "nbformat>=5.9,<6",
 ]
 test = [
   "coverage>=7.6,<8",
@@ -86,7 +86,6 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 # Executable source-tree examples bootstrap their import path explicitly.
 "examples/**/*.py" = ["E402"]
-"examples/**/*.ipynb" = ["E402"]
 # Preserve the historical enum string representation.
 "mf6pqc/coupling/__init__.py" = ["UP042"]
 

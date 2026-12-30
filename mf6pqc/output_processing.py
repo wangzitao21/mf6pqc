@@ -86,6 +86,7 @@ def save_results(
     result_times: list[float] | np.ndarray | None = None,
     metadata: dict[str, Any] | None = None,
     energy_results: dict[str, list | np.ndarray] | None = None,
+    storage_results: dict[str, list | np.ndarray] | None = None,
 ) -> None:
     """Validate and atomically save MF6PQC arrays plus a small manifest."""
     if not headings:
@@ -138,6 +139,12 @@ def save_results(
     if if_update_diffc:
         diffusion_values = np.asarray(results_diffc, dtype=float)
         expected_shape = (max(0, values.shape[0] - 1), values.shape[2])
+        if diffusion_values.ndim == 3:
+            expected_shape = (
+                expected_shape[0],
+                len((metadata or {}).get("components", ())),
+                expected_shape[1],
+            )
         if expected_shape[0] == 0 and diffusion_values.size == 0:
             diffusion_values = np.empty(expected_shape, dtype=float)
         if diffusion_values.shape != expected_shape:
@@ -179,6 +186,18 @@ def save_results(
                 raise ValueError(f"Energy field {name!r} must be positive")
             thermal_values[name] = field
 
+    storage_values = {}
+    for name, series in (storage_results or {}).items():
+        if name not in {"ss", "sy", "ss_used", "sy_used", "saturation"}:
+            raise ValueError(f"Unknown storage field: {name}")
+        field = np.asarray(series, dtype=float)
+        if field.shape != (values.shape[0], values.shape[2]):
+            raise ValueError(f"{name} results do not match the saved times and grid")
+        if not np.all(np.isfinite(field)) or np.any(field < 0):
+            raise ValueError(f"Invalid values for {name}")
+        if name == "saturation" and np.any(field > 1):
+            raise ValueError("Invalid saturation above 1")
+        storage_values[name] = field
     destination = Path(output_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
     result_path = destination / (filename or "results.npy")
@@ -207,6 +226,7 @@ def save_results(
     if if_update_diffc:
         arrays["diffc"] = diffusion_values
     arrays.update(thermal_values)
+    arrays.update(storage_values)
     for name, field in arrays.items():
         path = Path(f"{base}_{name}.npy")
         _atomic_save(path, field)
@@ -238,6 +258,15 @@ def save_results(
                 "temperature_for_flow is the lagged GWE field used by VSC; "
                 "temperature is the post-GWE field used by PhreeqcRM reactions"
             ),
+        }
+    if if_update_diffc and diffusion_values.ndim == 3:
+        manifest["diffusion_axes"] = ["time", "component", "cell"]
+    if storage_values:
+        manifest["hydraulic_storage"] = {
+            "fields": {name: f"{base.name}_{name}.npy" for name in storage_values},
+            "units": {"ss": "1/model length", "sy": "dimensionless", "saturation": "dimensionless"},
+            "time_axis": "result_times",
+            "semantics": "ss/sy are reaction-end targets. *_used refers to the last flow solve at each saved time.",
         }
     if metadata:
         manifest["run"] = metadata

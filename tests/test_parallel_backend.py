@@ -108,6 +108,29 @@ class Reactor:
         return 0
 
 
+class TableReactor(Reactor):
+    """Emulate RunCells selecting the last USER_PUNCH table."""
+
+    table = 1
+
+    def RunCells(self):
+        self.table = 2
+        return super().RunCells()
+
+    def SetCurrentSelectedOutputUserNumber(self, number):
+        self.table = number
+        return 0
+
+    def GetCurrentSelectedOutputUserNumber(self):
+        return self.table
+
+    def GetSelectedOutputColumnCount(self):
+        return 2 if self.table == 1 else 1
+
+    def GetSelectedOutput(self):
+        return super().GetSelectedOutput() if self.table == 1 else self.GetDensityCalculated()
+
+
 def broken_constructor(n):
     raise RuntimeError("deliberate initialization failure")
 
@@ -117,6 +140,31 @@ class ProcessBackendTests(unittest.TestCase):
         backend = _ProcessPhreeqcRM(n, p, constructor=Reactor, **options)
         self.addCleanup(backend.close)
         return backend
+
+    def test_private_density_read_does_not_change_batched_output(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                backend = _ProcessPhreeqcRM(5, 2, constructor=TableReactor, shared_memory=shared)
+                self.addCleanup(backend.close)
+                rm = CheckedPhreeqcRM(backend)
+                rm.user_output = 1
+                rm.RunCells()
+                self.assertEqual(rm.GetSelectedOutput().size, 10)
+                self.assertEqual(rm.diagnostics(2, 5).shape, (1, 5))
+                initial = np.arange(15, dtype=float)
+                output = np.empty((2, 5))
+                rm.advance_into(initial, 0.0, 0.25, np.empty_like(initial), output)
+                np.testing.assert_array_equal(output, (initial + 0.25).reshape(3, 5)[[0, 2]])
+                # A generated RHO column is also visible in the merged public
+                # result, while the exchange still has only two public columns.
+                rm.extra_output = 2
+                rm.generated_columns = {"RHO": "RHO"}
+                merged = np.empty((3, 5))
+                rm.advance_into(initial, 0.0, 0.25, np.empty_like(initial), merged)
+                np.testing.assert_array_equal(merged[:2], output)
+                np.testing.assert_array_equal(merged[2], rm.GetDensityCalculated())
+                rm.advance(initial, 0.0, 0.25)
+                np.testing.assert_array_equal(rm.GetSelectedOutput(), merged.ravel())
 
     def test_uneven_partitions_mixed_conditions_and_boundary_vector(self):
         b = self.make()

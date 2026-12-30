@@ -16,6 +16,7 @@ from mf6pqc.permeability import (
     FluidAdjustedKozenyCarmanUpdater,
     KozenyCarmanUpdater,
 )
+from mf6pqc.storage import PorosityStorageUpdater, StorageUpdater
 from mf6pqc.types import ArrayLike, SIARateEvaluator
 from mf6pqc.utils import require_integer, step_numbers
 
@@ -70,6 +71,9 @@ class FeedbackOptions:
     vertical_to_horizontal_k_ratio: float = 0.6
     boundary_conductance_updates: dict[str, dict[str, Any]] = field(default_factory=dict)
     fail_on_porosity_clipping: bool = False
+    update_specific_storage: bool = False
+    update_specific_yield: bool = False
+    storage_updater: StorageUpdater | None = None
 
 
 @dataclass(slots=True)
@@ -95,15 +99,73 @@ class EnergyOptions:
 
 @dataclass(slots=True)
 class SIAOptions:
-    """Convergence and relaxation controls for sequential iteration."""
+    """Controls for sequential iterative coupling.
+
+    kinetics="auto" recognises complete saturation-driven mineral laws
+    in the PHREEQC input. A cell-local mass-action correction then uses
+    transformed backward Euler with PhreeqcRM equilibrium checks. Other
+    inputs use native PHREEQC time integration, as does kinetics="phreeqc".
+    mineral_tolerance is an absolute residual in transformed inventory
+    units. Transport and source residuals use the concentration tolerances.
+    With kinetics="auto", accelerate=False selects native fixed-relaxation
+    Picard without source prediction. Request kinetics="mass_action" to
+    keep that mineral integrator fixed and use accelerate to toggle only
+    Anderson mixing. In this mode incompatible inputs raise an error.
+    The legacy fail flag remains accepted for compatibility.
+    No unconverged step can be committed.
+
+    With BUY enabled the mass-action path alternates one flow solve at
+    fixed density with the inner Picard solve. density_tolerance is a
+    separate ceiling in kg/m3 on the unrelaxed mismatch. The ordinary
+    absolute/relative checks also apply. No density loop runs otherwise.
+
+    With BUY, setting native_density_depth selects native PHREEQC with
+    verified GWT solves. A positive depth enables joint Anderson mixing
+    of reaction sources and density when accelerate=True. Zero retains
+    the original source update with the same transport checks. None leaves
+    the usual kinetics selection unchanged. The joint iteration is bounded
+    by maximum_iterations and requires separate GWF and GWT solutions.
+
+    GWT advection and diffusion come from each model. tvd_max_iterations
+    bounds the number of coupled limiter trials per fixed flow field.
+    Each trial still requires convergence of the native IMS solve.
+    tvd_max_subdivisions bounds successive halvings of one TDIS step.
+    Set it to zero to stop on the first failure. tvd_min_step_days sets
+    a lower bound on internally generated steps. An optional upper bound,
+    tvd_max_step_days, requests extra bisections even when the larger
+    step could converge. Both bounds use model days. The original stress
+    periods, MF6PQC output times and logical step numbers are preserved.
+    Native MF6 output may contain several times for the same KPER/KSTP.
+    Use TOTIM to distinguish accepted substeps.
+    For convertible cells, SIA follows the saturated mobile water volume.
+    Dry cells retain their solute until rewetting and suspend kinetics
+    on the accelerated path. This assumes no vadose-zone solute exchange.
+
+    charge_transport="independent" preserves the supplied Charge equation.
+    "stoichiometric" explicitly replaces it with the flux balance implied
+    by the element equations for a verified fixed-valence system. This
+    choice neither enforces electroneutrality nor models electromigration.
+    """
 
     maximum_iterations: int = 2000
     relative_tolerance: float = 1.0e-4
     absolute_tolerance: float = 1.0e-9
     source_relaxation: float = 0.5
     density_relaxation: float = 0.5
-    fail_on_nonconvergence: bool = False
+    fail_on_nonconvergence: bool = True
     rate_evaluator: SIARateEvaluator | None = None
+    kinetics: str = "auto"
+    mineral_tolerance: float = 1.0e-8
+    accelerate: bool = True
+    # Outer BUY residual in kg/m³, checked before relaxation.
+    density_tolerance: float = 1.0e-6
+    density_max_iterations: int = 50
+    tvd_max_iterations: int = 60
+    charge_transport: str = "independent"
+    tvd_max_subdivisions: int = 16
+    tvd_min_step_days: float = 0.0
+    tvd_max_step_days: float | None = None
+    native_density_depth: int | None = None
 
 
 @dataclass(slots=True)
@@ -195,7 +257,42 @@ class SimulationConfig:
             raise ValueError("signed_components must contain only non-empty component names")
         config.chemistry.signed_components = frozenset(name.strip().casefold() for name in signed)
         sia = config.sia
+        if not isinstance(sia.accelerate, bool):
+            raise ConfigurationError("sia.accelerate must be boolean")
+        if sia.kinetics not in {"auto", "phreeqc", "mass_action"}:
+            raise ConfigurationError("sia_kinetics must be auto, phreeqc or mass_action")
+        if sia.kinetics == "mass_action" and sia.rate_evaluator is not None:
+            raise ConfigurationError("mass_action cannot be combined with a custom rate evaluator")
+        if sia.charge_transport not in {"independent", "stoichiometric"}:
+            raise ConfigurationError("sia_charge_transport must be independent or stoichiometric")
+        if not np.isfinite(sia.mineral_tolerance) or sia.mineral_tolerance <= 0:
+            raise ConfigurationError("sia_mineral_tolerance must be finite and positive")
         sia.maximum_iterations = require_integer("sia_max_iterations", sia.maximum_iterations)
+        sia.tvd_max_iterations = require_integer("sia_tvd_max_iterations", sia.tvd_max_iterations)
+        sia.tvd_max_subdivisions = require_integer(
+            "sia_tvd_max_subdivisions", sia.tvd_max_subdivisions, minimum=0
+        )
+        if not np.isfinite(sia.tvd_min_step_days) or sia.tvd_min_step_days < 0:
+            raise ConfigurationError("sia_tvd_min_step_days must be finite and nonnegative")
+        if sia.tvd_max_step_days is not None and (
+            not np.isfinite(sia.tvd_max_step_days)
+            or sia.tvd_max_step_days <= 0.0
+            or sia.tvd_max_step_days < sia.tvd_min_step_days
+        ):
+            raise ConfigurationError(
+                "sia_tvd_max_step_days must be finite, positive and at least sia_tvd_min_step_days"
+            )
+        sia.density_max_iterations = require_integer(
+            "sia_density_max_iterations", sia.density_max_iterations
+        )
+        if sia.native_density_depth is not None:
+            sia.native_density_depth = require_integer(
+                "sia_native_density_depth", sia.native_density_depth, minimum=0
+            )
+            if not config.feedback.update_density or sia.kinetics == "mass_action":
+                raise ConfigurationError("native_density_depth requires native chemistry and BUY")
+        if not np.isfinite(sia.density_tolerance) or sia.density_tolerance <= 0:
+            raise ConfigurationError("sia_density_tolerance must be finite and positive")
         if (
             not np.isfinite(sia.relative_tolerance)
             or not np.isfinite(sia.absolute_tolerance)
@@ -226,6 +323,21 @@ class SimulationConfig:
         if not np.isfinite(energy.initial_field_tolerance) or energy.initial_field_tolerance < 0:
             raise ConfigurationError("initial_gwe_field_tolerance must be finite and nonnegative")
         feedback = config.feedback
+        for name in ("update_specific_storage", "update_specific_yield"):
+            if not isinstance(getattr(feedback, name), (bool, np.bool_)):
+                raise ConfigurationError(f"{name} must be a boolean")
+        if feedback.update_specific_storage or feedback.update_specific_yield:
+            if not feedback.update_porosity_and_k:
+                raise ConfigurationError("Storage feedback requires update_porosity_and_k=True")
+            if feedback.storage_updater is None:
+                if feedback.update_specific_storage:
+                    raise ConfigurationError(
+                        "Supply storage_updater=PorosityStorageUpdater(ss_slope=...) "
+                        "in inverse model length or a custom storage law for Ss"
+                    )
+                feedback.storage_updater = PorosityStorageUpdater(ss_slope=0.0)
+            if not callable(feedback.storage_updater):
+                raise ConfigurationError("storage_updater must be callable")
         feedback.boundary_conductance_updates = {
             name: dict(value)
             for name, value in (feedback.boundary_conductance_updates or {}).items()
@@ -309,11 +421,22 @@ LEGACY_FIELDS = {
     "use_phreeqc_calculated_density": "feedback.use_phreeqc_calculated_density",
     "porosity_update_mask": "feedback.porosity_update_mask",
     "sia_max_iterations": "sia.maximum_iterations",
+    "sia_kinetics": "sia.kinetics",
+    "sia_accelerate": "sia.accelerate",
+    "sia_mineral_tolerance": "sia.mineral_tolerance",
     "sia_rtol": "sia.relative_tolerance",
     "sia_atol": "sia.absolute_tolerance",
     "sia_rate_evaluator": "sia.rate_evaluator",
     "sia_source_relaxation": "sia.source_relaxation",
     "sia_density_relaxation": "sia.density_relaxation",
+    "sia_density_tolerance": "sia.density_tolerance",
+    "sia_density_max_iterations": "sia.density_max_iterations",
+    "sia_native_density_depth": "sia.native_density_depth",
+    "sia_tvd_max_iterations": "sia.tvd_max_iterations",
+    "sia_tvd_max_subdivisions": "sia.tvd_max_subdivisions",
+    "sia_tvd_min_step_days": "sia.tvd_min_step_days",
+    "sia_tvd_max_step_days": "sia.tvd_max_step_days",
+    "sia_charge_transport": "sia.charge_transport",
     "sia_fail_on_nonconvergence": "sia.fail_on_nonconvergence",
     "permeability_updater": "feedback.permeability_updater",
     "k33_ratio": "feedback.vertical_to_horizontal_k_ratio",
@@ -332,6 +455,9 @@ LEGACY_FIELDS = {
     "backend_factory": "backend_factory",
     "result_storage": "output.storage",
     "fail_on_porosity_clipping": "feedback.fail_on_porosity_clipping",
+    "update_specific_storage": "feedback.update_specific_storage",
+    "update_specific_yield": "feedback.update_specific_yield",
+    "storage_updater": "feedback.storage_updater",
 }
 
 __all__ = [

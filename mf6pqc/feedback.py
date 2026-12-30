@@ -17,6 +17,7 @@ from mf6pqc.backends import CheckedPhreeqcRM
 from mf6pqc.constants import K33_RATIO, MAX_POROSITY, MIN_POROSITY
 from mf6pqc.exceptions import BackendError, ConfigurationError, PropertyUpdateError
 from mf6pqc.properties import calculate_porosity, get_calculated_density, update_diffc
+from mf6pqc.storage import prepare_storage, update_storage
 from mf6pqc.utils import get_gwt_model_name, require_integer
 
 _logger = logging.getLogger(__name__)
@@ -134,6 +135,13 @@ def setup_diffusion_updates(sim) -> None:
     )
     if any(pointer.size != sim.nxyz for pointer in sim.diffc_ptrs):
         raise BackendError("GWT diffusion arrays do not match nxyz")
+    if getattr(sim, "last_coupling_method", None) == "SIA" and any(
+        not np.array_equal(x, sim.diffc_ptrs[0]) for x in sim.diffc_ptrs[1:]
+    ):
+        # The input DSP fields already include tortuosity. Infer a separate
+        # reference D0 for each component, maintaining its original units.
+        sim.component_diffusion = np.array(sim.diffc_ptrs) / np.cbrt(sim.porosity)
+        _logger.info("SIA scaling individual DSP diffusion fields with porosity")
 
 
 def setup_density_update(sim) -> None:
@@ -155,6 +163,7 @@ def prepare_feedback(sim) -> np.ndarray | None:
     setup_boundary_conductance_updates(sim)
     setup_diffusion_updates(sim)
     setup_density_update(sim)
+    prepare_storage(sim)
     return current_k11
 
 
@@ -222,6 +231,7 @@ def update_medium_properties(
                 diagnostics["minimum"] = min(diagnostics.get("minimum", minimum), minimum)
                 diagnostics["maximum"] = max(diagnostics.get("maximum", maximum), maximum)
             np.clip(new_porosity, MIN_POROSITY, MAX_POROSITY, out=new_porosity, where=clipped)
+        update_storage(sim, new_porosity)
         sim.porosity = new_porosity
         if isinstance(sim.phreeqc_rm, CheckedPhreeqcRM):
             sim.phreeqc_rm.commit_porosity(new_porosity)
@@ -235,7 +245,15 @@ def update_medium_properties(
             update_energy_porosity(sim, new_porosity)
 
         if sim.if_update_density:
-            density_new = get_calculated_density(sim) / 1000.0
+            if np.any(sim.saturation == 0):
+                density_new = (
+                    get_calculated_density(
+                        sim, dry=sim.saturation == 0, previous=sim.k_update_density_prev * 1000.0
+                    )
+                    / 1000.0
+                )
+            else:
+                density_new = get_calculated_density(sim) / 1000.0
             viscosity_new = sim.viscosity.copy()
             current_k11 = sim.perm_updater.update(
                 current_k11,
@@ -256,12 +274,17 @@ def update_medium_properties(
             )
 
     if sim.if_update_diffc:
-        new_diffc = update_diffc(sim.porosity, sim.d0)
+        reference = getattr(sim, "component_diffusion", None)
+        new_diffc = (
+            update_diffc(sim.porosity, sim.d0)
+            if reference is None
+            else reference * np.cbrt(sim.porosity)
+        )
         if not np.all(np.isfinite(new_diffc)) or np.any(new_diffc < 0.0):
             raise PropertyUpdateError("Diffusion updater returned non-finite or negative values")
         sim.current_diffusion = new_diffc
-        for pointer in sim.diffc_ptrs:
-            pointer[:] = new_diffc
+        for i, pointer in enumerate(sim.diffc_ptrs):
+            pointer[:] = new_diffc if reference is None else new_diffc[i]
     return current_k11
 
 

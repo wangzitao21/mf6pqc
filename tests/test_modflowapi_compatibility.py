@@ -82,10 +82,8 @@ class ModflowApiCompatibilityTests(unittest.TestCase):
                     continue
                 owner = node.func.value
                 if not (
-                    isinstance(owner, ast.Name)
-                    and owner.id == "modflow_api"
-                    or isinstance(owner, ast.Attribute)
-                    and owner.attr == "modflow_api"
+                    (isinstance(owner, ast.Name) and owner.id == "modflow_api")
+                    or (isinstance(owner, ast.Attribute) and owner.attr == "modflow_api")
                 ):
                     continue
                 name = node.func.attr

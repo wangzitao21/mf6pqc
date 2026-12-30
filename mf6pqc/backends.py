@@ -4,6 +4,8 @@ import contextlib
 import logging
 import numbers
 import os
+import shutil
+import tempfile
 import warnings
 from dataclasses import dataclass
 from functools import cache, wraps
@@ -37,6 +39,49 @@ class CheckedPhreeqcRM:
         self.backend = backend
         self._read_cache: dict[str, Any] = {}
         self._concentration_buffer = None
+        self.run_cells_calls = 0
+        self.positive_time_calls = 0
+        self.time_step_seconds = 0.0
+        self.definition_revision = 0
+        self.user_output = None
+        self.extra_output = None
+        self.generated_columns = {}
+
+    def add_diagnostics(self, expressions):
+        """Add one private USER_PUNCH table and retain the public table selection."""
+        existing = [
+            self.GetNthSelectedOutputUserNumber(i) for i in range(self.GetSelectedOutputCount())
+        ]
+        number = max([0, *existing]) + 1
+        if self.user_output is None:
+            self.user_output = self.GetCurrentSelectedOutputUserNumber()
+        lines = [
+            f"SELECTED_OUTPUT {number}",
+            "-reset false",
+            "-high_precision true",
+            f"USER_PUNCH {number}",
+            "-headings " + " ".join(expressions),
+            "-start",
+        ]
+        lines.extend(f"{i * 10} PUNCH {expr}" for i, expr in enumerate(expressions.values(), 1))
+        self.RunString(True, False, False, "\n".join([*lines, "-end", "END", ""]))
+        return number
+
+    def diagnostics(self, number, cells):
+        self.SetCurrentSelectedOutputUserNumber(number)
+        try:
+            return np.asarray(self.GetSelectedOutput()).reshape(-1, cells).copy()
+        finally:
+            self.SetCurrentSelectedOutputUserNumber(self.user_output)
+
+    def _with_generated_columns(self, selected):
+        if (
+            self.extra_output is not None
+            and self.GetCurrentSelectedOutputUserNumber() == self.user_output
+        ):
+            extra = self.diagnostics(self.extra_output, self.GetGridCellCount())
+            return np.concatenate([np.asarray(selected).ravel(), extra.ravel()])
+        return selected
 
     def __getattr__(self, name: str):
         attribute = getattr(self.backend, name)
@@ -48,7 +93,8 @@ class CheckedPhreeqcRM:
             def read(*args, **kwargs):
                 if not args and not kwargs and name in self._read_cache:
                     return self._read_cache.pop(name)
-                return getattr(self.backend, name)(*args, **kwargs)
+                value = getattr(self.backend, name)(*args, **kwargs)
+                return self._with_generated_columns(value) if name == "GetSelectedOutput" else value
 
             setattr(self, name, read)
             return read
@@ -60,12 +106,47 @@ class CheckedPhreeqcRM:
         @wraps(attribute)
         def checked(*args, **kwargs):
             self._read_cache.clear()
-            result = attribute(*args, **kwargs)
+            if (
+                os.name == "nt"
+                and name in {"LoadDatabase", "RunFile"}
+                and args
+                and not str(args[-1]).isascii()
+                and Path(args[-1]).is_file()
+            ):
+                # The Windows narrow-character PHREEQC file reader cannot
+                # open some Unicode paths. Only the synchronous read uses a
+                # temporary alias. Provenance always describes the real input.
+                with tempfile.TemporaryDirectory(prefix="mf6pqc_read_") as tmp:
+                    alias = shutil.copyfile(args[-1], Path(tmp) / "input.dat")
+                    result = attribute(*args[:-1], str(alias), **kwargs)
+            else:
+                result = attribute(*args, **kwargs)
             if isinstance(result, numbers.Integral) and result < 0:
                 detail = ""
                 with contextlib.suppress(AttributeError, RuntimeError):
                     detail = str(backend.GetErrorString()).strip()
                 raise BackendError(f"PhreeqcRM {name} failed (status {result}): {detail}")
+            if name == "SetTimeStep":
+                self.time_step_seconds = float(args[0] if args else backend.GetTimeStep())
+            elif name == "RunCells":
+                self.run_cells_calls += 1
+                self.positive_time_calls += int(self.time_step_seconds > 0)
+                if self.user_output is not None:
+                    self.SetCurrentSelectedOutputUserNumber(self.user_output)
+            elif name in {
+                "RunFile",
+                "RunString",
+                "LoadDatabase",
+                "SetRepresentativeVolume",
+                "SetUnitsKinetics",
+                "SetComponentH2O",
+                "UseSolutionDensityVolume",
+                "SetUnitsSolution",
+                "CreateMapping",
+                "InitialKinetics2Module",
+                "InitialPhreeqc2Module",
+            }:
+                self.definition_revision += 1
             return result
 
         setattr(self, name, checked)
@@ -82,6 +163,7 @@ class CheckedPhreeqcRM:
             reacted, selected = advance(
                 self.backend, concentrations, start_time, time_step, temperature
             )
+            selected = self._with_generated_columns(selected)
         self._read_cache.update(GetConcentrations=reacted, GetSelectedOutput=selected)
 
     def advance_into(
@@ -98,9 +180,23 @@ class CheckedPhreeqcRM:
             np.copyto(reacted, values)
             np.copyto(selected.ravel(), np.asarray(output).ravel())
         else:
+            # Workers exchange only the public table. Generated mineral or
+            # density columns belong to a separate numbered USER_PUNCH table.
+            public = selected
+            if self.extra_output is not None:
+                cells = self.GetGridCellCount()
+                rows = selected.reshape(-1, cells)
+                public = rows[: len(rows) - len(self.generated_columns)]
             advance(
-                self.backend, concentrations, start_time, time_step, reacted, selected, temperature
+                self.backend, concentrations, start_time, time_step, reacted, public, temperature
             )
+            if self.extra_output is not None:
+                extra = self.diagnostics(self.extra_output, cells)
+                if len(public) + len(extra) != len(rows):
+                    raise BackendError("Generated chemistry output shape changed during reaction")
+                rows[len(public) :] = extra
+            self.run_cells_calls += 1
+            self.positive_time_calls += int(time_step > 0)
         self._concentration_buffer = reacted
         self._read_cache.update(GetConcentrations=reacted, GetSelectedOutput=selected.ravel())
 
@@ -128,13 +224,17 @@ class BatchedChemistryBackend(Protocol):
     def commit_porosity_into(self, porosity, concentrations) -> None: ...
 
 
-def solve_prepared_modflow(modflow_api, solution_id, maximum):
+def solve_prepared_modflow(modflow_api, solution_id, maximum, *, predictor_address=None):
     converged = False
     iterations = 0
     try:
         while iterations < maximum:
             converged = bool(modflow_api.solve(solution_id))
             iterations += 1
+            if not converged and iterations == 2 and predictor_address is not None:
+                from mf6pqc.coupling.matrix_transport import predict_linear_solution
+
+                predict_linear_solution(modflow_api, solution_id, predictor_address)
             if converged:
                 break
     finally:

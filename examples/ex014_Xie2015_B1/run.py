@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import re
 import sys
 from pathlib import Path
 
@@ -13,13 +11,12 @@ sys.path.insert(0, str(CASE_DIR.parents[1]))
 import numpy as np
 
 from examples.ex014_Xie2015_B1.modflow_model import build_model
+from examples.example_utils import modflow_paths
 from mf6pqc import (
     MF6PQC,
     BackendPaths,
     CellFields,
     FeedbackOptions,
-    ImplicitOptions,
-    KineticReaction,
     OutputOptions,
     SimulationConfig,
 )
@@ -27,15 +24,7 @@ from mf6pqc import (
 INPUT_DIR = CASE_DIR / "input_data"
 WORKSPACE = CASE_DIR / "simulation"
 OUTPUT_DIR = CASE_DIR / "output"
-MODFLOW_LIBRARY = Path(
-    os.environ.get(
-        "MF6PQC_LIBMF6",
-        CASE_DIR.parents[1]
-        / "bin"
-        / "mf6.8.0"
-        / {"win32": "libmf6.dll", "darwin": "libmf6.dylib"}.get(sys.platform, "libmf6.so"),
-    )
-)
+MODFLOW_LIBRARY, MODFLOW_EXECUTABLE = modflow_paths()
 
 NLAY = 1
 NROW = 1
@@ -58,6 +47,9 @@ INITIAL_HEAD = 0.0
 CALCITE_MOLAR_VOLUME = 100.0894 / 2710.0
 INITIAL_CALCITE_VOLUME_FRACTION = 0.3
 DEFAULT_MAX_STEP_YEARS = 0.3
+MAXIMUM_STEP_YEARS = DEFAULT_MAX_STEP_YEARS
+FINAL_YEARS = 500.0
+MINERAL_MOLAR_VOLUMES = {"Calcite": CALCITE_MOLAR_VOLUME}
 
 
 def time_discretization(years=500.0, max_step_years=DEFAULT_MAX_STEP_YEARS):
@@ -92,8 +84,24 @@ def time_discretization(years=500.0, max_step_years=DEFAULT_MAX_STEP_YEARS):
     return (periods, save_steps)
 
 
-def main() -> None:
-    periods, save_steps = time_discretization(500.0, DEFAULT_MAX_STEP_YEARS)
+def run_case(
+    maximum_step_years,
+    workspace,
+    output_dir,
+    *,
+    method="SIA",
+    hooks=None,
+    save_results=True,
+    advection="UPSTREAM",
+    **solver_options,
+):
+    periods, save_steps = time_discretization(FINAL_YEARS, maximum_step_years)
+    if method.casefold() in {"strang", "strang_splitting"}:
+        pairs = []
+        for duration, count, ratio in periods:
+            weights = ratio ** (np.arange(count, dtype=float) - count + 1)
+            pairs.extend((float(dt), 2, 1.0) for dt in duration * weights / weights.sum())
+        periods = pairs
     ic_mapping = {"solution": 0, "kinetics": 1}
     simulation_config = SimulationConfig(
         case_name="ex014",
@@ -103,13 +111,13 @@ def main() -> None:
             database=INPUT_DIR / "database.dat",
             chemistry_input=INPUT_DIR / "input.pqi",
             modflow_library=MODFLOW_LIBRARY,
-            workspace=WORKSPACE,
-            output_directory=OUTPUT_DIR,
+            workspace=workspace,
+            output_directory=output_dir,
         ),
         fields=CellFields(pressure_atm=1.0, porosity=POROSITY),
         feedback=FeedbackOptions(
             update_porosity_and_k=True,
-            mineral_molar_volumes={"Calcite": CALCITE_MOLAR_VOLUME},
+            mineral_molar_volumes=MINERAL_MOLAR_VOLUMES,
             vertical_to_horizontal_k_ratio=VERTICAL_CONDUCTIVITY_RATIO,
             fail_on_porosity_clipping=True,
             boundary_conductance_updates={
@@ -119,29 +127,17 @@ def main() -> None:
         ),
         output=OutputOptions(save_steps=save_steps),
         fail_on_modflow_nonconvergence=True,
-    )
-    parameters = re.findall(
-        "(?im)^\\s*-parms\\s+([\\d.eE+\\-]+)\\s*$", (INPUT_DIR / "input.pqi").read_text()
-    )
-    if len(parameters) != 1:
-        raise ValueError("B1 input must define one Calcite rate constant")
-    simulation_config.implicit = ImplicitOptions(
-        reactions=(
-            KineticReaction(
-                "Calcite",
-                {"Ca": 1, "C": 1, "O": 3},
-                float(parameters[0]) * 86400.0,
-                surface_exponent=2 / 3,
-            ),
-        )
+        **solver_options,
     )
     hydraulic_conductivity = np.full((NLAY, NROW, NCOL), HYDRAULIC_CONDUCTIVITY)
-    with MF6PQC.from_config(simulation_config) as simulator:
-        initial_concentrations = simulator.setup(ic_map=ic_mapping)
-        species = simulator.get_components()
-        inflow_concentrations = simulator.get_initial_concentrations(1)
+    with MF6PQC.from_config(simulation_config) as sim:
+        initial_concentrations = sim.setup(ic_map=ic_mapping)
+        species = sim.get_components()
+        inflow_concentrations = sim.get_initial_concentrations(1)
         build_model(
-            workspace=WORKSPACE,
+            mf6_executable=MODFLOW_EXECUTABLE,
+            advection=advection,
+            workspace=workspace,
             species=species,
             initial_concentrations=initial_concentrations,
             inflow_concentrations=inflow_concentrations,
@@ -164,9 +160,15 @@ def main() -> None:
             diffc=DIFFC,
             boundary_distance=BOUNDARY_DISTANCE,
         )
-        simulator.run("Implicit")
-        simulator.save_results()
-        print("ex014 done.")
+        sim.run(method, hooks=hooks)
+        if save_results:
+            sim.save_results()
+        return sim.coupling_diagnostics()
+
+
+def main():
+    run_case(MAXIMUM_STEP_YEARS, WORKSPACE, OUTPUT_DIR)
+    print(f"B1 complete: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":

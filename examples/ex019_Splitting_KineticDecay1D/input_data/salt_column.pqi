@@ -1,0 +1,62 @@
+# Synthetic numerical test, 25 C, Pitzer database from ex020.
+# Solution 0 was equilibrated separately with Halite and Sylvite at SI=0
+# from Na=4.0, K=1.2 and Cl=5.2 mol/kgw, pH 7. No equilibrium phases
+# remain in the column. Kinetic amounts are mol/L bulk. PARM(1) sets
+# the rate scale (0.20 and 0.08 mol/L bulk/day, expressed per second).
+TITLE Equilibrated brine, water undersaturated in halite and sylvite
+SOLUTION 0
+    temp 25
+    units mol/kgw
+    pH 7.017311457190281
+    Na 5.106545123401135
+    K 2.0902207435675515
+    Cl 7.196765707669411 charge
+END
+SOLUTION 1
+    temp 25
+    units mol/kgw
+    pH 7
+    Na 0.05
+    K 0.001
+    Cl 0.051 charge
+END
+KINETICS 1
+Halite
+    -m0 3.0
+    -parms 2.314814814814815e-6
+    -tol 1e-10
+Sylvite
+    -m0 1.0
+    -parms 9.259259259259259e-7
+    -tol 1e-10
+END
+RATES
+Halite
+    -start
+10 k = PARM(1)
+20 IF M > 0 THEN k = k * (M/M0)^(2/3) ELSE k = 0
+30 moles = k * (1 - SR("Halite")) * TIME
+40 SAVE moles
+    -end
+Sylvite
+    -start
+10 k = PARM(1)
+20 IF M > 0 THEN k = k * (M/M0)^(2/3) ELSE k = 0
+30 moles = k * (1 - SR("Sylvite")) * TIME
+40 SAVE moles
+    -end
+END
+USER_PUNCH 1
+    -headings Halite d_Halite SI_Halite Sylvite d_Sylvite SI_Sylvite
+    -start
+10 PUNCH KIN("Halite"), KIN_DELTA("Halite"), SI("Halite")
+20 PUNCH KIN("Sylvite"), KIN_DELTA("Sylvite"), SI("Sylvite")
+    -end
+END
+SELECTED_OUTPUT 1
+    -reset false
+    -high_precision true
+END
+PRINT
+    -warnings 0
+END

@@ -61,7 +61,7 @@ class KineticReaction:
     saturation_index_heading: str | None = None
     minimum_amount: ArrayLike = 0.0
 
-    def validated(self):
+    def validated(self, *, allow_linear_surface=False):
         if not isinstance(self.name, str) or not self.name or any(c.isspace() for c in self.name):
             raise ConfigurationError("KineticReaction.name must be one PHREEQC kinetic name")
         if (
@@ -75,7 +75,9 @@ class KineticReaction:
             raise ConfigurationError(
                 "Kinetic stoichiometry must contain finite, nonzero coefficients"
             )
-        if not np.isfinite(self.surface_exponent) or not 0 <= self.surface_exponent < 1:
+        if not np.isfinite(self.surface_exponent) or not (
+            0 <= self.surface_exponent < 1 or (allow_linear_surface and self.surface_exponent == 1)
+        ):
             raise ConfigurationError("surface_exponent must be in [0, 1)")
         if self.driving_force is not None and not callable(self.driving_force):
             raise ConfigurationError("driving_force must be callable or None")

@@ -78,7 +78,11 @@ def check_distribution(directory: Path) -> None:
     print(f"{package} {version}: wheel and source archive passed.")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    check_distribution(parser.parse_args().directory)
+    check_distribution(parser.parse_args(argv).directory)
+
+
+if __name__ == "__main__":
+    main()

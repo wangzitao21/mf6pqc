@@ -84,6 +84,8 @@ class ChemistryState:
     density_row: int = -1
     input_provenance: dict = field(default_factory=dict)
     initial_condition_modules: tuple[str, ...] = ()
+    kinetics_ids: np.ndarray | None = None
+    input_revision: int = 0
 
 
 @dataclass(slots=True)
@@ -91,6 +93,7 @@ class TransportState:
     backend: Any = None
     simulation: Any = None
     energy_binding: Any = None
+    storage_feedback: Any = None
     head_addr: Any = None
     botm_arr: np.ndarray | None = None
     top_arr: np.ndarray | None = None
@@ -110,6 +113,7 @@ class TransportState:
     diffc_tags: dict = field(default_factory=dict)
     diffc_ptrs: tuple = ()
     current_diffusion: np.ndarray | None = None
+    component_diffusion: np.ndarray | None = None
     density_addr: Any = None
     density_ptr: np.ndarray | None = None
     k_update_density_prev: np.ndarray | None = None

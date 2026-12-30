@@ -28,6 +28,7 @@ from mf6pqc.results import (
 from mf6pqc.results import (
     should_save_time_step as should_save_time_step,
 )
+from mf6pqc.storage import apply_storage
 from mf6pqc.utils import get_gwt_model_name, get_species_slice
 
 _logger = logging.getLogger(__name__)
@@ -88,6 +89,22 @@ class SIACouplingState:
     time_step_schedule: np.ndarray
     current_dt: float = 0.0
     nonnegative_slices: tuple[slice, ...] | None = None
+    fixed: np.ndarray | None = None
+    reservoir_transfer: np.ndarray | None = None
+    flow_id: int | None = None
+    predictor_addresses: dict[int, str] | None = None
+    reuse_flow: bool = False
+    accelerate: bool = False
+    feasible_rates: np.ndarray | None = None
+    cutbacks: int = 0
+    tighter_kinetics: str | None = None
+    kinetic_atol: float | None = None
+    dry_inventory: np.ndarray | None = None
+    storage_correction: np.ndarray | None = None
+    water_table: Any = None
+    verified_transport: Any = None
+    density_predictor: np.ndarray | None = None
+    hold_density: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,12 +113,15 @@ class CouplingHooks:
 
     Transport and reaction hooks run before SNIA commits chemistry feedback.
     Step hooks run after a complete logical step for every coupling method.
+    on_substep runs at each accepted accelerated TVD endpoint, including
+    unsplit steps. The third argument is the substep diagnostic record.
     """
 
     on_initialize: Callable[[Any, Any], None] | None = None
     on_transport: Callable[[Any, StandardCouplingState, float], None] | None = None
     on_reaction: Callable[[Any, StandardCouplingState], None] | None = None
     on_step: Callable[[Any, Any], None] | None = None
+    on_substep: Callable[[Any, SIACouplingState, dict], None] | None = None
 
     def __post_init__(self):
         for item in fields(self):
@@ -119,7 +139,7 @@ def validate_setup(sim) -> None:
 
 
 def cache_basic_geometry(sim) -> None:
-    """Cache GWF geometry used by saturation-aware future extensions."""
+    """Cache GWF geometry for storage and saturation-dependent transport."""
     sim.head_addr = sim.modflow_api.get_var_address("X", sim.flow_model_name)
     model = sim.sim.get_model(sim.flow_model_name)
     sim.botm_arr = np.asarray(model.dis.bot.values).ravel()
@@ -517,6 +537,7 @@ def solve_modflow_solutions(
     """Solve all registered MODFLOW solutions for the prepared time step."""
     for solution_id, iteration_pointer in state.solution_iterations.items():
         sim.modflow_api.prepare_solve(solution_id)
+        apply_storage(sim, solution_id)
         if sim.if_update_density and solution_id == 1 and current_density is not None:
             sim.density_ptr[:] = current_density
         # prepare_solve reloads stress-period package arrays.
@@ -588,6 +609,8 @@ def finalize_results(sim, logical_steps: int, start_wall_time: float) -> None:
     """Freeze output lists into arrays and report elapsed wall time."""
     sim.results = np.asarray(sim.results)
     sim.result_times = np.asarray(sim.result_times, dtype=float)
+    if len(getattr(sim, "results_saturation", ())):
+        sim.results_saturation = np.asarray(sim.results_saturation)
     if sim.result_times.size != sim.results.shape[0]:
         raise CouplingError(
             "Stored result times do not align with selected-output frames: "
@@ -598,6 +621,10 @@ def finalize_results(sim, logical_steps: int, start_wall_time: float) -> None:
         sim.results_K = np.asarray(sim.results_K)
     if sim.if_update_diffc:
         sim.results_diffc = np.asarray(sim.results_diffc)
+    if getattr(sim, "storage_feedback", None) is not None:
+        for name, _ in sim.storage_feedback.fields():
+            attr = "results_" + name
+            setattr(sim.history, attr, np.asarray(getattr(sim.history, attr)))
     if getattr(sim, "energy_enabled", False):
         from mf6pqc.energy import finalize_energy_results
 

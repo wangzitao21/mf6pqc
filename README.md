@@ -27,16 +27,14 @@ MF6PQC couples groundwater flow and solute transport in MODFLOW 6 with geochemic
   <tr>
     <td align="center" valign="middle"><a href=".github/assets/ex010-reactive-transport.png"><img src=".github/assets/ex010-reactive-transport.png" width="280" alt="PHT3D 10: multicomponent distributions in a heterogeneous aquifer and comparison with reference results" /></a></td>
     <td align="center" valign="middle"><a href=".github/assets/ex018-density-circulation.png"><img src=".github/assets/ex018-density-circulation.png" width="280" alt="Hamann 2015: temporal evolution of density distributions and groundwater streamlines under evaporative concentration" /></a></td>
-    <td align="center" valign="middle"><a href=".github/assets/ex021-brine-feedback.png"><img src=".github/assets/ex021-brine-feedback.png" width="280" alt="Brine feedback case: hydraulic conductivity changes, preferential pathways, and overall responses under four feedback scenarios" /></a></td>
+    <td align="center" valign="middle"><a href=".github/assets/ex020-brine-feedback.png"><img src=".github/assets/ex020-brine-feedback.png" width="280" alt="Brine feedback case: hydraulic conductivity changes, preferential pathways, and overall responses under four feedback scenarios" /></a></td>
   </tr>
   <tr>
-    <td align="center"><a href="examples/ex010_PHT3D_10/plot.ipynb"><b>ex010 · PHT3D 10</b></a><br/>Multicomponent transport and benchmark comparison</td>
-    <td align="center"><a href="examples/ex018_Hamann2015/plot.ipynb"><b>ex018 · Hamann 2015</b></a><br/>Brine plume and long-term density circulation</td>
-    <td align="center"><a href="examples/ex021_Brine_Feedback2D/plot.ipynb"><b>ex021 · Brine Feedback</b></a><br/>Mineral dissolution and evolution of hydraulic properties</td>
+    <td align="center"><a href="examples/ex010_PHT3D_10/plot.py"><b>ex010 · PHT3D 10</b></a><br/>Multicomponent transport and benchmark comparison</td>
+    <td align="center"><a href="examples/ex018_Hamann2015/plot.py"><b>ex018 · Hamann 2015</b></a><br/>Brine plume and long-term density circulation</td>
+    <td align="center"><a href="examples/ex020_Brine_Feedback2D/plot.py"><b>ex020 · Brine Feedback</b></a><br/>Mineral dissolution and evolution of hydraulic properties</td>
   </tr>
 </table>
-
-Click an image to view it at full resolution, or click an example name to open its plotting notebook.
 
 ## How the Models Are Coupled
 
@@ -54,14 +52,12 @@ flowchart LR
 
 | Capability                | Description                                                                                                                                                              |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Coupling algorithms       | SNIA, Strang, and SIA splitting; supports comparisons of accuracy, iteration counts, and computational cost                                                              |
+| Coupling algorithms       | Compares SNIA, Strang splitting, and SIA in terms of accuracy, iteration counts, and runtime. SIA supports Aitken relaxation and Anderson acceleration.                  |
 | Geochemical processes     | Uses PhreeqcRM to manage PHREEQC solutions, equilibrium phases, kinetics, and other supported reaction entities                                                          |
 | Density feedback          | Passes solution density calculated by the geochemical model to the MODFLOW 6 density-coupling pathway                                                                    |
-| Medium evolution          | Updates porosity based on changes in mineral volume and, when configured, updates hydraulic conductivity and diffusion coefficients                                      |
+| Medium evolution          | Updates porosity from changes in mineral volume and can also update hydraulic conductivity, diffusion coefficients, specific storage, and specific yield                 |
 | Temperature and viscosity | Optional GWE/VSC pathways; thermal-coupling examples (under active development) demonstrate interactions among temperature, reaction rates, and viscosity                |
 | Result management         | Stores component lists, simulation times, reaction results, and enabled physical properties; new runs include summaries of the computational environment and input files |
-
-Feedback mechanisms are configured independently for each example. Enabling a particular feedback mechanism requires the corresponding physical assumptions, parameters, and MODFLOW package configuration.
 
 ## Quick Start
 
@@ -73,7 +69,7 @@ Python 3.11 or later is required. To install the released package:
 python -m pip install mf6pqc
 ```
 
-> PhreeqcRM 0.0.17 is currently recommended because we have observed reduced native multithreading performance with PhreeqcRM 0.0.18 in Python/OpenMP configurations due to GIL lock contention. Although this issue can be mitigated using mf6pqc's `parallel.py`, we still recommend PhreeqcRM 0.0.17 for the current release.
+> MF6PQC requires `phreeqcrm==0.0.17`, as specified in [pyproject.toml](pyproject.toml). We observed reduced native multithreading performance with PhreeqcRM 0.0.18 in Python/OpenMP configurations due to GIL lock contention.
 
 To reproduce the examples included in this repository, clone the full repository and install the example dependencies:
 
@@ -85,7 +81,7 @@ python -m pip install -e ".[examples]"
 
 ### Configure MODFLOW 6
 
-mf6pqc supports the latest MODFLOW 6 release, version 6.8.0. Download the appropriate distribution for your operating system from the [official USGS MODFLOW 6.8.0 release page](https://github.com/MODFLOW-ORG/modflow6/releases/tag/6.8.0), and place the dynamic library and executable in the repository's `bin/mf6.8.0/` directory. Installing mf6pqc from PyPI does not automatically install the MODFLOW dynamic library.
+MF6PQC was tested with MODFLOW 6.8.0. Download the appropriate distribution for your operating system from the [official USGS MODFLOW 6.8.0 release page](https://github.com/MODFLOW-ORG/modflow6/releases/tag/6.8.0), and place the dynamic library and executable in the repository's `bin/mf6.8.0/` directory.
 
 | Operating System | Dynamic Library | Executable |
 | ---------------- | --------------- | ---------- |
@@ -93,7 +89,7 @@ mf6pqc supports the latest MODFLOW 6 release, version 6.8.0. Download the approp
 | Linux            | `libmf6.so`     | `mf6`      |
 | macOS            | `libmf6.dylib`  | `mf6`      |
 
-Alternatively, use `MF6PQC_BIN` to specify the directory containing the binaries, or set `MF6PQC_LIBMF6` and `MF6PQC_MF6_EXE` separately. For example, in PowerShell:
+For `ex001`–`ex020`, use `MF6PQC_BIN` to specify the directory containing the binaries, or set `MF6PQC_LIBMF6` and `MF6PQC_MF6_EXE` separately. For `ex999`, use `MF6PQC_LIBMF6` to override the library path. The following PowerShell example runs `ex001`.
 
 ```powershell id="configure-mf6"
 $env:MF6PQC_BIN = 'C:\modflow\mf6.8.0\bin'
@@ -102,46 +98,38 @@ python examples/ex001_PHT3D_01/run.py
 
 ### Run an Example
 
-Using the first example in the repository, run the following commands from the repository root:
+From the repository root, run the simulation first, then plot the saved results.
 
 ```bash id="run-example"
 python examples/ex001_PHT3D_01/run.py
-jupyter lab examples/ex001_PHT3D_01/plot.ipynb
+python examples/ex001_PHT3D_01/plot.py
 ```
 
-Alternatively, enter the example directory and run `python run.py`.
+Alternatively, enter the example directory and run `python run.py` followed by `python plot.py`. The first example saves its figure as `output/ex001.png`.
 
 ## Examples and Publication Figures
 
-The `examples/` directory contains 22 examples. Each example directory follows a consistent structure with three files and three subdirectories:
+The `examples/` directory contains 21 examples. Each example includes `input_data/` and three Python scripts. The run creates `output/` and, where needed, `simulation/`.
 
 ```text id="example-structure"
 example_name/
 ├── input_data/       # PHREEQC input, databases, initial fields, and reference data
-├── simulation/       # MODFLOW 6 input, numerical output, and lossless archives
-├── output/           # Reaction and physical-property results, lossless archives, and exported figures
+├── simulation/       # MODFLOW 6 input files and simulation results
+├── output/           # MF6PQC results and exported PNG figures
 ├── modflow_model.py  # Grid, boundaries, physical parameters, and MODFLOW model
 ├── run.py            # Geochemical initialization, coupling configuration, and simulation entry point
-└── plot.ipynb        # Result loading, visualization, and numerical validation
+└── plot.py           # Read saved results and generate PNG figures
 ```
-
-Configuration and modeling functions are placed in `modflow_model.py` or `run.py`, batch-comparison logic is placed in `run.py`, and post-processing and plotting are handled in `plot.ipynb`. The examples share [example_utils.py](examples/example_utils.py) in the root of the `examples/` directory for path resolution, result loading, and archive restoration.
 
 ## Extending Your Own Model
 
-Under `examples/`, copy a complete example directory representing a similar physical process and rename it, for example, `ex022_MyCase`. Keep the new directory at the same level as the shared `example_utils.py` file. After copying the example, modify the following:
+Under `examples/`, copy a complete example directory representing a similar physical process and rename it, for example, `ex021_MyCase`.
 
 1. Configure the model grid, boundary conditions, hydraulic parameters, time discretization, and transport packages in `modflow_model.py`.
 2. Configure the geochemical database, PHREEQC input, initial fields, and reference data in `input_data/`.
 3. Configure geochemical zoning, component mapping, the coupling algorithm, and physical-property feedback in `run.py`.
-4. Use `plot.ipynb` to verify simulation times, units, conservation relationships, and errors relative to reference results before interpreting the model output.
+4. Adapt `plot.py` to the saved variables and output times.
 
-The number of grid cells, concentration-array layout, geochemical zoning, and saved output times must remain mutually consistent. When comparing algorithms or feedback mechanisms, clearly define which inputs and boundary conditions are held constant.
-
-## License and Citation
+## License
 
 MF6PQC is licensed under [GPL-3.0-only](LICENSE). MODFLOW 6, PhreeqcRM, geochemical databases, and benchmark studies retain their respective authorship attribution and applicable terms.
-
-* [MF6PQC source code and releases](https://github.com/wangzitao21/mf6pqc)
-* [MODFLOW 6.8.0 software citation](https://doi.org/10.5066/P1PGE9XW)
-* [Issue tracker](https://github.com/wangzitao21/mf6pqc/issues)

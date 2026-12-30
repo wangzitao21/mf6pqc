@@ -1,8 +1,12 @@
-"""Run the ex018_Hamann2015 reactive-transport benchmark."""
+"""Run ex018 with zero-solute evaporation in a new pair of run directories.
+
+Use run_auxmixed("auxmixed_repeat") for an independent repeat, or
+run_auxmixed("auxmixed_check1000", check=True) for the tighter first-period test.
+Use run_auxmixed("auxmixed_sia50", method="SIA", steps=50) to test BUY coupling.
+"""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sys
@@ -13,29 +17,23 @@ sys.path.insert(0, str(CASE_DIR.parents[1]))
 import numpy as np
 
 from examples.ex018_Hamann2015.modflow_model import Grid, TimeConfig, build_model
+from examples.example_utils import modflow_paths
 from mf6pqc import (
     MF6PQC,
     BackendPaths,
     CellFields,
     ChemistryOptions,
+    CouplingHooks,
     FeedbackOptions,
     OutputOptions,
     ProcessBackendFactory,
+    SIAOptions,
     SimulationConfig,
 )
+from mf6pqc.utils import require_integer
 
 INPUT_DIR = CASE_DIR / "input_data"
-WORKSPACE = CASE_DIR / "simulation"
-OUTPUT_DIR = CASE_DIR / "output"
-MODFLOW_LIBRARY = Path(
-    os.environ.get(
-        "MF6PQC_LIBMF6",
-        CASE_DIR.parents[1]
-        / "bin"
-        / "mf6.8.0"
-        / {"win32": "libmf6.dll", "darwin": "libmf6.dylib"}.get(sys.platform, "libmf6.so"),
-    )
-)
+MODFLOW_LIBRARY, MODFLOW_EXECUTABLE = modflow_paths()
 
 DAYS_PER_YEAR = 365.25
 POROSITY = 0.25
@@ -66,9 +64,27 @@ def build_reference_grid() -> Grid:
     return grid
 
 
-def build_time_config() -> TimeConfig:
+def build_time_config(*, first_period_only: bool = False, steps: int | None = None) -> TimeConfig:
     perioddata = ((1000.0 * DAYS_PER_YEAR, 10000, 1.0), (5000.0 * DAYS_PER_YEAR, 50000, 1.0))
     snapshots = (1.0, 20.0, 40.0, 70.0, 1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0)
+    if first_period_only:
+        perioddata = perioddata[:1]
+        snapshots = tuple(y for y in snapshots if y <= 1000.0)
+    if steps is not None:
+        # Shorten the run without changing dt or crossing a period boundary.
+        remaining = require_integer("steps", steps)
+        periods = []
+        for length, count, ratio in perioddata:
+            used = min(remaining, count)
+            periods.append((length * used / count, used, ratio))
+            remaining -= used
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError("steps exceeds the selected ex018 simulation duration")
+        perioddata = tuple(periods)
+        end = sum(length for length, _, _ in perioddata) / DAYS_PER_YEAR
+        snapshots = (*(year for year in snapshots if year < end), end)
     global_steps: list[int] = []
     by_period: dict[int, list[int]] = {}
     for year in snapshots:
@@ -108,38 +124,62 @@ def evaporation_rates_mm_per_year(grid: Grid, split_x: float = SPLIT_X) -> np.nd
     return rates
 
 
-def water_only_sink_rates(grid: Grid, split_x: float = SPLIT_X) -> np.ndarray:
-    rates = np.zeros(grid.nxyz, dtype=float)
-    split_col = int(np.count_nonzero(grid.x_centres < split_x))
-    evaporation = evaporation_rates_mm_per_year(grid, split_x=split_x)
-    rates[split_col : grid.ncol] = evaporation / 1000.0 / DAYS_PER_YEAR * grid.delr[split_col:]
-    return rates
+def run_auxmixed(
+    label: str,
+    *,
+    check: bool = False,
+    method: str = "SNIA",
+    steps: int | None = None,
+    density_depth: int = 6,
+) -> None:
+    """Run the original SNIA or native SIA with a common 36.525-day step.
 
-
-def main() -> None:
+    In SIA, depth zero retains source Aitken and half-relaxed density.
+    Positive depths use joint Anderson mixing with unit relaxation.
+    """
+    method = method.upper()
+    if method not in ("SNIA", "SIA"):
+        raise ValueError("ex018 supports SNIA or SIA")
+    sia = method == "SIA"
+    if not label.startswith("auxmixed") or Path(label).name != label:
+        raise ValueError("Use a single directory name starting with auxmixed")
+    output_dir = CASE_DIR / "output" / label
+    workspace = CASE_DIR / "simulation" / label
     grid = build_reference_grid()
     evaporation_rates = evaporation_rates_mm_per_year(grid, split_x=SPLIT_X)
-    time_config = build_time_config()
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    time_config = build_time_config(first_period_only=check, steps=steps)
+    options = SIAOptions()
+    if sia:
+        options.kinetics = "phreeqc"
+        options.native_density_depth = require_integer("density_depth", density_depth, minimum=0)
+        if options.native_density_depth:
+            options.source_relaxation = options.density_relaxation = 1.0
+    # The original compensated run lives in the parent directories.
+    if workspace.exists() or output_dir.exists():
+        raise FileExistsError(f"Run {label!r} exists. Use run_auxmixed with a new label.")
+    output_dir.mkdir(parents=True)
+    workspace.mkdir(parents=True)
     equilibrium_phases = np.full(grid.nxyz, 2, dtype=np.int32)
     equilibrium_phases[: grid.ncol] = 1
     simulation_config = SimulationConfig(
         case_name="ex018",
         nxyz=grid.nxyz,
         nthreads=1,
-        backend_factory=ProcessBackendFactory(processes=min(32, os.cpu_count() or 1)),
+        backend_factory=ProcessBackendFactory(
+            processes=min(7 if check else 24, os.cpu_count() or 1)
+        ),
         paths=BackendPaths(
             database=INPUT_DIR / "database.dat",
             chemistry_input=INPUT_DIR / "input.pqi",
             modflow_library=MODFLOW_LIBRARY,
-            workspace=WORKSPACE,
-            output_directory=OUTPUT_DIR,
+            workspace=workspace,
+            output_directory=output_dir,
         ),
         fields=CellFields(porosity=POROSITY, density_kg_per_litre=0.99987),
         chemistry=ChemistryOptions(transport_water_component=True),
+        sia=options,
         feedback=FeedbackOptions(
             update_density=True,
-            water_only_sink_rates=water_only_sink_rates(grid, split_x=SPLIT_X),
             use_phreeqc_calculated_density=True,
         ),
         output=OutputOptions(
@@ -152,9 +192,14 @@ def main() -> None:
             ic_map={"solution": 0, "equilibrium_phases": equilibrium_phases}
         )
         species = simulator.get_components()
+        if "H2O" not in species or simulator.has_water_only_sinks:
+            raise ValueError("AUXMIXED requires explicit H2O and no SRC compensation.")
         recharge_concentrations = simulator.get_initial_concentrations(0)
         build_model(
-            workspace=WORKSPACE,
+            mf6_executable=MODFLOW_EXECUTABLE,
+            workspace=workspace,
+            sia=sia,
+            transport_tolerance=1e-10 if check else 1e-6,
             species=species,
             initial_concentrations=initial_concentrations,
             recharge_concentrations=recharge_concentrations,
@@ -171,40 +216,60 @@ def main() -> None:
             reference_density=REFERENCE_DENSITY,
             split_x=SPLIT_X,
         )
-        metadata = {
-            "paper": "Hamann et al. (2015), doi:10.1002/2015WR017833",
-            "scenario": "RWM",
-            "nlay": grid.nlay,
-            "nrow": grid.nrow,
-            "ncol": grid.ncol,
-            "nxyz": grid.nxyz,
-            "components": species,
-            "componentH2O": True,
-            "solution_density_volume": False,
-            "pure_water_sink_solute_compensation": True,
-            "snapshot_years": [0.0, *time_config.snapshot_years],
-            "snapshot_steps_global": [0, *time_config.snapshot_steps_global],
-            "perioddata_days": [list(record) for record in time_config.perioddata],
-            "domain_length_m": float(grid.delr.sum()),
-            "domain_depth_m": float(grid.delv.sum()),
-            "max_delr_m": float(grid.delr.max()),
-            "max_delv_m": float(grid.delv.max()),
-            "evaporation_weighted_mean_mm_per_year": float(
-                np.average(evaporation_rates, weights=grid.delr[grid.x_centres >= SPLIT_X])
-            ),
-        }
-        (OUTPUT_DIR / "model_metadata.json").write_text(
-            json.dumps(metadata, indent=2), encoding="utf-8"
+        # Check raw GWT concentrations, including signed Charge. For SIA
+        # only the accepted trial contributes to the physical water balance.
+        cells = slice(int(np.count_nonzero(grid.x_centres < SPLIT_X)), grid.ncol)
+        minimum = np.full(len(species), np.inf)
+        saved = frozenset(time_config.snapshot_steps_global)
+        aqueous = [np.array(initial_concentrations).reshape(len(species), -1).copy()]
+
+        def check_transport(sim, state, dt):
+            field = state.transported.reshape(len(species), grid.nxyz)
+            np.minimum(minimum, field[:, cells].min(axis=1), out=minimum)
+
+        def save_frame(sim, state):
+            if sia:
+                check_transport(sim, state, state.current_dt)
+            if state.logical_step not in saved:
+                return
+            aqueous.append(state.reacted.reshape(len(species), -1).copy())
+            tmp = output_dir / "snapshot.npz"
+            diagnostics = {}
+            if sia:
+                diagnostics = dict(
+                    sia_iterations=sim.sia_iterations,
+                    flow_solves=[d["density_iterations"] for d in sim.sia_diagnostics],
+                    density_residual=[d["density_residual"] for d in sim.sia_diagnostics],
+                    native_density_depth=options.native_density_depth,
+                )
+            np.savez(
+                tmp,
+                results=np.asarray(sim.results),
+                headings=sim.headings,
+                years=np.asarray(sim.result_times) / DAYS_PER_YEAR,
+                delr=grid.delr,
+                delv=grid.delv,
+                components=species,
+                aqueous=aqueous,
+                min_transport_evaporation=minimum,
+                steps=state.logical_step,
+                evaporation_mm_yr=evaporation_rates,
+                **diagnostics,
+            )
+            tmp.replace(output_dir / "results.npz")
+
+        simulator.run(
+            method=method,
+            hooks=CouplingHooks(on_transport=None if sia else check_transport, on_step=save_frame),
         )
-        np.save(OUTPUT_DIR / "grid_delr_m.npy", grid.delr)
-        np.save(OUTPUT_DIR / "grid_delv_m.npy", grid.delv)
-        simulator.run()
-        simulator.save_results()
-        np.save(
-            OUTPUT_DIR / "result_times_years.npy",
-            np.asarray([0.0, *time_config.snapshot_years], dtype=float),
+        np.testing.assert_allclose(
+            simulator.result_times / DAYS_PER_YEAR, [0.0, *time_config.snapshot_years]
         )
-    print("ex018 done.")
+    print(f"ex018 done. Results in {output_dir}")
+
+
+def main() -> None:
+    run_auxmixed("auxmixed")
 
 
 if __name__ == "__main__":

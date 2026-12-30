@@ -150,6 +150,12 @@ def _chemistry_worker(connection, count, constructor):
                 elif name == "commit_porosity":
                     chemistry.SetPorosity(arguments[0])
                     result = chemistry.GetConcentrations()
+                elif name == "SetCurrentSelectedOutputUserNumber":
+                    # A batched advance calls RunCells inside this process.
+                    # Restore the parent's selection before reading output.
+                    status = chemistry.SetCurrentSelectedOutputUserNumber(*arguments)
+                    chemistry.user_output = arguments[0]
+                    result = status, chemistry.GetSelectedOutputColumnCount()
                 else:
                     result = getattr(chemistry, name)(*arguments)
                 connection.send((True, result))
@@ -338,6 +344,10 @@ class _ProcessPhreeqcRM:
             for connection, message in zip(self.connections, messages, strict=True):
                 connection.send(message)
             values = self._receive_all(name)
+            if name == "SetCurrentSelectedOutputUserNumber":
+                # A private diagnostic read may have changed the cached width.
+                status, self._selected_columns = values[0]
+                return status
             if name == "advance":
                 return (
                     self._gather([value[0] for value in values], "GetConcentrations"),

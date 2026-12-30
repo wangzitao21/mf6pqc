@@ -51,11 +51,23 @@ class ResultHistory:
     results_porosity: object = field(default_factory=list)
     results_K: object = field(default_factory=list)
     results_diffc: object = field(default_factory=list)
+    results_saturation: object = field(default_factory=list)
     results_temperature: object = field(default_factory=list)
     results_temperature_for_flow: object = field(default_factory=list)
     results_viscosity: object = field(default_factory=list)
     results_reference_K: object = field(default_factory=list)
     results_effective_K: object = field(default_factory=list)
+    results_ss: object = field(default_factory=list)
+    results_ss_used: object = field(default_factory=list)
+    results_sy: object = field(default_factory=list)
+    results_sy_used: object = field(default_factory=list)
+
+    def storage_fields(self):
+        """Values at chemistry commit and in the last flow solve at each saved time."""
+        for key in ("ss", "ss_used", "sy", "sy_used", "saturation"):
+            values = getattr(self, "results_" + key)
+            if len(values):
+                yield key, values
 
     def prepare(self, count, shapes, storage):
         for name, shape in shapes.items():
@@ -85,10 +97,19 @@ def prepare_results(sim, state, total_steps):
         first = (-sim.save_interval_offset) % sim.save_interval
         saved = max(0, (total_steps - 1 - first) // sim.save_interval + 1)
     shapes = {"results": (len(sim.headings), sim.nxyz), "result_times": ()}
+    if len(history.results_saturation):
+        shapes["results_saturation"] = (sim.nxyz,)
     if sim.if_update_porosity_K:
         shapes.update(results_porosity=(sim.nxyz,), results_K=(sim.nxyz,))
     if sim.if_update_diffc:
-        shapes["results_diffc"] = (sim.nxyz,)
+        shapes["results_diffc"] = (
+            (sim.nxyz,)
+            if getattr(sim, "component_diffusion", None) is None
+            else (sim.ncomps, sim.nxyz)
+        )
+    if getattr(sim, "storage_feedback", None) is not None:
+        for key, _ in sim.storage_feedback.fields():
+            shapes["results_" + key] = (sim.nxyz,)
     if sim.energy_enabled:
         shapes.update(results_temperature=(sim.nxyz,), results_temperature_for_flow=(sim.nxyz,))
         if sim.vsc_enabled:
@@ -108,6 +129,8 @@ def save_time_step_results(sim, logical_step, current_time=None, *, current_k11=
     if not should_save_time_step(sim, logical_step):
         return
     append_frame(sim.results, sim.selected_output)
+    if len(getattr(sim, "results_saturation", ())):
+        append_frame(sim.results_saturation, sim.saturation)
     if current_time is not None:
         sim.result_times.append(float(current_time))
     if sim.if_update_porosity_K:
@@ -115,6 +138,9 @@ def save_time_step_results(sim, logical_step, current_time=None, *, current_k11=
         append_frame(sim.results_K, current_k11)
     if sim.if_update_diffc:
         append_frame(sim.results_diffc, sim.current_diffusion)
+    if getattr(sim, "storage_feedback", None) is not None:
+        for key, values in sim.storage_feedback.fields():
+            append_frame(getattr(sim.history, "results_" + key), values)
     if getattr(sim, "energy_enabled", False):
         from mf6pqc.energy import save_energy_time_step_results
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -12,13 +11,12 @@ sys.path.insert(0, str(CASE_DIR.parents[1]))
 import numpy as np
 
 from examples.ex015_Xie2015_B2.modflow_model import build_model
+from examples.example_utils import modflow_paths
 from mf6pqc import (
     MF6PQC,
     BackendPaths,
     CellFields,
     FeedbackOptions,
-    ImplicitOptions,
-    KineticReaction,
     OutputOptions,
     SimulationConfig,
 )
@@ -26,15 +24,7 @@ from mf6pqc import (
 INPUT_DIR = CASE_DIR / "input_data"
 WORKSPACE = CASE_DIR / "simulation"
 OUTPUT_DIR = CASE_DIR / "output"
-MODFLOW_LIBRARY = Path(
-    os.environ.get(
-        "MF6PQC_LIBMF6",
-        CASE_DIR.parents[1]
-        / "bin"
-        / "mf6.8.0"
-        / {"win32": "libmf6.dll", "darwin": "libmf6.dylib"}.get(sys.platform, "libmf6.so"),
-    )
-)
+MODFLOW_LIBRARY, MODFLOW_EXECUTABLE = modflow_paths()
 
 POROSITY = 0.35
 HYDRAULIC_CONDUCTIVITY = 0.000116 * 86400
@@ -45,20 +35,6 @@ PROFILE_YEARS = (10, 100, 1000)
 MINERAL_MOLAR_VOLUMES = {
     "Calcite": 0.03693335793357933,
     "Gypsum": 0.0742121551724138,
-}
-MINERALS = {
-    "Calcite": {
-        "stoichiometry": {"Ca": 1, "C": 1, "O": 3},
-        "rate_constant": 5e-08,
-        "initial_volume_fraction": 0.3,
-        "surface_exponent": 2 / 3,
-    },
-    "Gypsum": {
-        "stoichiometry": {"Ca": 1, "S": 1, "O": 6, "H": 4},
-        "rate_constant": 5e-08,
-        "initial_volume_fraction": 0.0,
-        "surface_exponent": 0,
-    },
 }
 SOLUTION_TOTALS = (
     {"Ca": 0.000169512, "C": 0.0002695, "S": 0.000169512, "Na": 0.00032},
@@ -120,33 +96,27 @@ def normalize_solution(values, components, totals):
     return result
 
 
-def main():
-    periods, saves, _ = schedule(FINAL_YEARS, MAXIMUM_STEP_YEARS, PROFILE_YEARS)
+def run_case(
+    maximum_step_years,
+    workspace,
+    output_dir,
+    *,
+    method="SIA",
+    hooks=None,
+    save_results=True,
+    advection="UPSTREAM",
+    **solver_options,
+):
+    periods, saves, times = schedule(FINAL_YEARS, maximum_step_years, PROFILE_YEARS)
+    if method.casefold() in {"strang", "strang_splitting"}:
+        periods = [(float(dt), 2, 1.0) for dt in np.diff(np.r_[0.0, times])]
     n = 81
     phi = POROSITY
     conductivity = HYDRAULIC_CONDUCTIVITY
     d0 = DIFFC
     widths = np.r_[0.0125, np.full(n - 2, 0.025), 0.0125]
-    reactive = np.ones(n)
-    reactions = tuple(
-        KineticReaction(
-            name,
-            mineral["stoichiometry"],
-            reactive * mineral["rate_constant"] * 86400,
-            surface_exponent=mineral["surface_exponent"],
-            minimum_amount=reactive * 1e-10 / MINERAL_MOLAR_VOLUMES[name],
-            saturation_index_heading=None,
-            reference_amount=(
-                mineral["initial_volume_fraction"] / MINERAL_MOLAR_VOLUMES[name]
-                if mineral["surface_exponent"]
-                else None
-            ),
-        )
-        for name, mineral in MINERALS.items()
-    )
     feedback = FeedbackOptions(
         update_porosity_and_k=True,
-        porosity_update_mask=reactive.astype(bool),
         mineral_molar_volumes=MINERAL_MOLAR_VOLUMES,
         vertical_to_horizontal_k_ratio=1.0,
         fail_on_porosity_clipping=True,
@@ -163,21 +133,14 @@ def main():
             database=INPUT_DIR / "database.dat",
             chemistry_input=INPUT_DIR / "input.pqi",
             modflow_library=MODFLOW_LIBRARY,
-            workspace=WORKSPACE,
-            output_directory=OUTPUT_DIR,
+            workspace=workspace,
+            output_directory=output_dir,
         ),
         fields=CellFields(pressure_atm=1.0, porosity=phi, free_water_diffusion_model_units=d0),
         feedback=feedback,
         output=OutputOptions(save_steps=saves),
-        implicit=ImplicitOptions(
-            reactions=reactions,
-            dense_limit=1024,
-            derivative_refresh=1,
-            maximum_iterations=80,
-            porosity_coupling="lagged",
-            predict_porosity=False,
-        ),
         fail_on_modflow_nonconvergence=True,
+        **solver_options,
     )
     with MF6PQC.from_config(config) as sim:
         initial = sim.setup(ic_map={"solution": 0, "kinetics": 1})
@@ -193,10 +156,12 @@ def main():
         from mf6pqc.coupling.common import update_selected_output
 
         update_selected_output(sim)
-        sim.results[0] = sim.selected_output
+        sim.results[0] = sim.selected_output.copy()
         initial = initial.ravel()
         build_model(
-            workspace=WORKSPACE,
+            mf6_executable=MODFLOW_EXECUTABLE,
+            advection=advection,
+            workspace=workspace,
             species=sim.get_components(),
             initial_concentrations=initial,
             inflow_concentrations=inlet,
@@ -219,9 +184,15 @@ def main():
             diffc=np.cbrt(phi) * d0,
             boundary_distance=widths[0] / 2,
         )
-        sim.run("Implicit")
-        sim.save_results()
-        print(f"B2 complete: {OUTPUT_DIR}")
+        sim.run(method, hooks=hooks)
+        if save_results:
+            sim.save_results()
+        return sim.coupling_diagnostics()
+
+
+def main():
+    run_case(MAXIMUM_STEP_YEARS, WORKSPACE, OUTPUT_DIR)
+    print(f"B2 complete: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":

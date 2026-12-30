@@ -27,6 +27,7 @@ def build_model(
     boundary_node_species: str | None,
     pore_velocity: float,
     mf6_executable: str | Path | None = None,
+    restore_at: float | None = None,
 ) -> flopy.mf6.MFSimulation:
     """Build and write the MODFLOW 6 inputs and return the unrun simulation."""
     workspace = Path(workspace).expanduser().resolve()
@@ -40,17 +41,34 @@ def build_model(
     inflow_concentrations = np.asarray(inflow_concentrations).reshape(len(species))
     if mf6_executable is None:
         mf6_executable = "mf6"
-    if boundary_node_species is not None and ncol < 2:
-        raise ValueError("An explicit boundary node requires at least two nodes")
+    if ncol < 2:
+        raise ValueError("Two fixed heads require at least two nodes")
     delr = length / (ncol - 1 if boundary_node_species is not None else ncol)
-    hydraulic_conductivity = pore_velocity * porosity * length
+    # Unit head drop is imposed between end-cell centres, including in test B.
+    hydraulic_conductivity = pore_velocity * porosity * (ncol - 1) * delr
     simulation = flopy.mf6.MFSimulation(
         sim_name="splitting_decay",
         sim_ws=str(workspace),
         exe_name=mf6_executable,
         verbosity_level=0,
     )
-    flopy.mf6.ModflowTdis(simulation, time_units="DAYS", nper=1, perioddata=[(perlen, nstp, 1.0)])
+    # Keep the Pitzer solution totals consistent with the initial GWT fields.
+    simulation.simulation_data.float_precision = 16
+    simulation.simulation_data.float_characters = 24
+    periods = [(perlen, nstp, 1.0)]
+    inlet_data = {0: [((0, 0, 0), 1.0, *inflow_concentrations)]}
+    if restore_at is not None:
+        split = round(restore_at * nstp / perlen)
+        if (
+            boundary_node_species is not None
+            or not 0 < split < nstp
+            or not np.isclose(perlen * split / nstp, restore_at, rtol=0.0, atol=1e-11)
+        ):
+            raise ValueError("Brine restoration requires an internal salt-column step boundary")
+        periods = [(restore_at, split, 1.0), (perlen - restore_at, nstp - split, 1.0)]
+        brine = [initial_fields[name][0] for name in species]
+        inlet_data[1] = [((0, 0, 0), 1.0, *brine)]
+    flopy.mf6.ModflowTdis(simulation, time_units="DAYS", nper=len(periods), perioddata=periods)
     gwf = flopy.mf6.ModflowGwf(simulation, modelname="gwf_model", save_flows=True)
     flow_ims = flopy.mf6.ModflowIms(
         simulation,
@@ -75,7 +93,7 @@ def build_model(
         gwf,
         pname="inlet",
         auxiliary=species,
-        stress_period_data=[((0, 0, 0), 1.0, *inflow_concentrations)],
+        stress_period_data=inlet_data,
     )
     flopy.mf6.ModflowGwfchd(gwf, pname="outlet", stress_period_data=[((0, 0, ncol - 1), 0.0)])
     src_data = [((0, 0, column), 0.0) for column in range(ncol)]

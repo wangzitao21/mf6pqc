@@ -25,10 +25,12 @@ from mf6pqc.coupling.common import (
     update_selected_output,
     validate_setup,
 )
+from mf6pqc.coupling.matrix_transport import MatrixTransport
 from mf6pqc.exceptions import ConfigurationError, ConvergenceError, CouplingError
 from mf6pqc.feedback import write_conductivity_for_step
 from mf6pqc.kinetics import KineticState
 from mf6pqc.properties import update_diffc
+from mf6pqc.storage import update_storage
 from mf6pqc.utils import ensure_array, get_gwt_model_name
 
 
@@ -38,149 +40,28 @@ def _readonly(values):
     return result
 
 
-class _NativeTransport:
-    def __init__(self, sim, state):
-        self.api, self.sim, self.state = sim.modflow_api, sim, state
-        self.n = sim.nxyz
-        self.flow = self.scalar(sim.flow_model_name + "/IDSOLN")
-        if np.any(self.ptr(sim.flow_model_name + "/" + sim.npf_package_name + "/ICELLTYPE") != 0):
-            raise ConfigurationError(
-                "Implicit requires confined (ICELLTYPE=0), fully saturated flow cells"
-            )
-        self.ids, self.old, self.sources, self.nodes, self.counts, self.csr = [], [], [], [], [], []
-        self.ptrs = [v["ptr"] for v in state.concentration_variables.values()]
-        self.ibounds = []
-        for component in sim.components:
-            model = get_gwt_model_name(component).upper()
-            sid = self.scalar(model + "/IDSOLN")
-            self.ids.append(sid)
-            if not np.allclose(
-                self.ptr(model + "/DIS/TOP"), sim.top_arr, rtol=0, atol=1e-12
-            ) or not np.allclose(self.ptr(model + "/DIS/BOT"), sim.botm_arr, rtol=0, atol=1e-12):
-                raise ConfigurationError("Implicit GWT geometry must match the GWF grid")
-            if not np.allclose(self.ptr(model + "/MST/THETAM"), sim.porosity, rtol=0, atol=1e-12):
-                raise ConfigurationError("Implicit chemistry and GWT initial porosities must match")
-            self.old.append(self.ptr(model + "/XOLD"))
-            self.ibounds.append(self.ptr(model + "/IBOUND"))
-            self.sources.append(self.ptr(model + "/SRC/SMASSRATE"))
-            self.nodes.append(self.ptr(model + "/SRC/NODELIST"))
-            self.counts.append(self.ptr(model + "/SRC/NBOUND"))
-            if self.sources[-1].size != self.n:
-                raise ConfigurationError("Implicit requires SRC with one entry per active cell")
-            if self.scalar(model + "/ADV/IADVWT") != 0:
-                raise ConfigurationError(
-                    "Implicit currently requires UPSTREAM advection; TVD transport corrections "
-                    "have not passed coarse-step convergence validation. Use SNIA/SIA for TVD."
-                )
-            for variable in ("MST/ISRB", "MST/IDCY"):
-                if self.scalar(model + "/" + variable) != 0:
-                    raise ConfigurationError(
-                        "Implicit requires GWT MST without sorption/decay; "
-                        f"{model}/{variable} is enabled"
-                    )
-            prefix = f"SLN_{sid}"
-            ia = self.ptr(prefix + "/IA").astype(int) - 1
-            ja = self.ptr(prefix + "/JA").astype(int) - 1
-            if len(ia) != self.n + 1 or len(ja) != ia[-1]:
-                raise ConfigurationError("Implicit requires a separate IMS solution for each GWT")
-            self.csr.append((self.ptr(prefix + "/AMAT"), ja, ia))
-        if len(set([self.flow, *self.ids])) != len(self.ids) + 1:
-            raise ConfigurationError("Implicit requires separate GWF and component IMS solutions")
-        model = get_gwt_model_name(sim.components[0]).upper()
-        self.volume = self.ptr(model + "/DIS/AREA").copy() * sim.cell_thick
-        if self.volume.shape != (self.n,) or np.any(self.volume <= 0):
-            raise ConfigurationError(
-                "Implicit requires positive cell volumes on a fully active grid"
-            )
-
-    def ptr(self, name):
-        return self.api.get_value_ptr(name.upper())
-
-    def scalar(self, name):
-        return int(self.ptr(name).ravel()[0])
-
-    def solve(self, sid):
-        # A sparse direct predictor also handles IMS stagnation for almost
-        # neutral signed Charge. MF6 must still confirm convergence afterward.
-        maximum = int(self.state.solution_iterations[sid][0])
-        converged = False
-        try:
-            for count in range(1, maximum + 1):
-                if self.api.solve(sid):
-                    converged = True
-                    break
-                if count == 2 and sid in self.ids:
-                    from scipy.sparse import csr_matrix
-                    from scipy.sparse.linalg import spsolve
-
-                    i = self.ids.index(sid)
-                    values, ja, ia = self.csr[i]
-                    matrix = csr_matrix((values.copy(), ja, ia), shape=(self.n, self.n))
-                    rhs = self.ptr(f"SLN_{sid}/RHS").copy()
-                    predictor = spsolve(matrix, rhs)
-                    if not np.all(np.isfinite(predictor)):
-                        raise ConvergenceError("Non-finite MODFLOW direct predictor")
-                    self.ptrs[i][:] = predictor
-                    d = self.sim.implicit_diagnostics
-                    d["transport_direct_predictors"] = d.get("transport_direct_predictors", 0) + 1
-        finally:
-            self.api.finalize_solve(sid)
-        if not converged:
-            self.sim.modflow_convergence_failures.append(
-                dict(solution_id=sid, iterations=count, time_days=self.state.current_time)
-            )
-            raise ConvergenceError(f"Implicit MODFLOW solution {sid} did not converge")
-
-    def source(self, i, value):
-        nodes = self.nodes[i].astype(int) - 1
-        if self.counts[i][0] != self.n or not np.array_equal(np.sort(nodes), np.arange(self.n)):
-            raise ConfigurationError("Implicit SRC must cover every active cell exactly once")
-        self.sources[i][:] = value[nodes]
-
-    def unreacted(self, old):
-        self.api.prepare_solve(self.flow)
-        self.solve(self.flow)
-        for i, sid in enumerate(self.ids):
-            free = self.ibounds[i] > 0
-            self.ptrs[i][free] = old[i, free]
-            self.api.prepare_solve(sid)
-            if self.state.logical_step == 0 and np.any(self.sources[i]):
-                raise ConfigurationError(
-                    "Implicit reserves SRC for reactions; initialize its mass rates to zero"
-                )
-            self.source(i, np.zeros(self.n))
-            # Near-zero signed charge is often charge-balance roundoff. Keep
-            # its old field as the IMS initial guess to avoid BCGS breakdown.
-            self.ptrs[i][free] = old[i, free] if np.max(abs(old[i])) < 1e-10 else 0.0
-            self.solve(sid)
-        base = np.array(self.ptrs)
-        return base, self.matrices()
-
-    def matrices(self):
-        from scipy.sparse import csr_matrix
-
-        return [csr_matrix((v.copy(), ja, ia), shape=(self.n, self.n)) for v, ja, ia in self.csr]
-
-    def commit(self, old, concentrations, rates):
-        for i, sid in enumerate(self.ids):
-            if not np.any(rates[i]):
-                continue
-            free = self.ibounds[i] > 0
-            self.ptrs[i][free] = old[i, free]
-            self.api.prepare_solve(sid)
-            self.old[i][:] = old[i]
-            self.source(i, rates[i] * self.volume)
-            self.ptrs[i][:] = concentrations[i]
-            self.solve(sid)
-        return np.array(self.ptrs)
-
-
 def run_implicit(sim):
     validate_setup(sim)
     options = sim.config.implicit
     reactions = options.reactions
     if not reactions:
-        raise ConfigurationError("Implicit requires ImplicitOptions(reactions=...)")
+        from mf6pqc.coupling.mineral_input import mineral_reactions
+
+        try:
+            reactions = mineral_reactions(sim)
+            if any(
+                r.prefactor is not None or r.affinity_power != 1 or r.surface_exponent == 1
+                for r in reactions
+            ):
+                raise ConfigurationError("Use SIA for solution-dependent TST prefactors")
+            if options.chemical_jacobian == "finite_difference" and all(
+                sim.headings.count("SR_" + r.name) == 1 for r in reactions
+            ):
+                from dataclasses import replace
+
+                reactions = tuple(replace(r, saturation_index_heading=None) for r in reactions)
+        except ValueError as error:
+            raise ConfigurationError("Implicit requires ImplicitOptions(reactions=...)") from error
     if (
         sim.componentH2O
         or sim.solution_density_volume
@@ -276,7 +157,7 @@ def run_implicit(sim):
     start = time.perf_counter()
     cache_basic_geometry(sim)
     state = build_standard_state(sim)
-    native = _NativeTransport(sim, state)
+    native = MatrixTransport(sim, state, sim.implicit_diagnostics)
     rm, api = sim.phreeqc_rm, sim.modflow_api
     rm.SetRebalanceFraction(0.0)  # Trial cell masks must not trigger repeated worker migration.
     old_c = np.empty((sim.ncomps, sim.nxyz))
@@ -557,6 +438,7 @@ def run_implicit(sim):
                 raise CouplingError("Implicit native transport equation balance failed")
         api.finalize_time_step()
         sim.porosity = phi(mineral)
+        update_storage(sim, sim.porosity)
         if sim.if_update_porosity_K:
             state.current_k11 = sim.perm_updater.update(state.current_k11, old_phi, sim.porosity)
         endpoint = (

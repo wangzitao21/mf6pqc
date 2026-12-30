@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -12,20 +11,13 @@ sys.path.insert(0, str(CASE_DIR.parents[1]))
 import numpy as np
 
 from examples.ex001_PHT3D_01.modflow_model import build_model
+from examples.example_utils import modflow_paths
 from mf6pqc import MF6PQC, BackendPaths, CellFields, OutputOptions, SimulationConfig
 
 INPUT_DIR = CASE_DIR / "input_data"
 WORKSPACE = CASE_DIR / "simulation"
 OUTPUT_DIR = CASE_DIR / "output"
-MODFLOW_LIBRARY = Path(
-    os.environ.get(
-        "MF6PQC_LIBMF6",
-        CASE_DIR.parents[1]
-        / "bin"
-        / "mf6.8.0"
-        / {"win32": "libmf6.dll", "darwin": "libmf6.dylib"}.get(sys.platform, "libmf6.so"),
-    )
-)
+MODFLOW_LIBRARY, MODFLOW_EXECUTABLE = modflow_paths()
 
 NLAY = 1
 NROW = 1
@@ -77,6 +69,7 @@ def main() -> None:
         initial_concentrations[charge_index * NXYZ : (charge_index + 1) * NXYZ] = 0.0
         inflow_concentrations[charge_index] = 0.0
         build_model(
+            mf6_executable=MODFLOW_EXECUTABLE,
             workspace=WORKSPACE,
             species=species,
             initial_concentrations=initial_concentrations,

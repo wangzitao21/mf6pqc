@@ -21,6 +21,7 @@ from mf6pqc.coupling import (
 from mf6pqc.coupling.common import CouplingHooks
 from mf6pqc.exceptions import ConfigurationError, CouplingError
 from mf6pqc.input_processing import (
+    _condition_indices,
     setup_mixed_ic,
     setup_single_ic,
 )
@@ -39,6 +40,7 @@ from mf6pqc.permeability import PowerLawUpdater as PowerLawUpdater
 from mf6pqc.properties import extract_output_information, get_calculated_density
 from mf6pqc.results import ResultHistory
 from mf6pqc.runtime import CellState, ChemistryState, RunStatus, TransportState, bind_aliases
+from mf6pqc.storage import StorageUpdater
 from mf6pqc.types import ArrayLike, SIARateEvaluator
 from mf6pqc.utils import require_integer
 
@@ -90,7 +92,7 @@ class mf6pqc:
         sia_atol: float = 1.0e-9,
         sia_source_relaxation: float = 0.5,
         sia_density_relaxation: float = 0.5,
-        sia_fail_on_nonconvergence: bool = False,
+        sia_fail_on_nonconvergence: bool = True,
         sia_rate_evaluator: SIARateEvaluator | None = None,
         permeability_updater: BasePermeabilityUpdater | None = None,
         k33_ratio: float = 0.6,
@@ -110,8 +112,19 @@ class mf6pqc:
         signed_components: tuple[str, ...] | list[str] = ("Charge",),
         *,
         result_storage: str = "memory",
+        sia_kinetics: str = "auto",
+        sia_density_tolerance: float = 1.0e-6,
+        sia_density_max_iterations: int = 50,
+        sia_native_density_depth: int | None = None,
+        sia_tvd_max_iterations: int = 60,
+        sia_charge_transport: str = "independent",
+        sia_accelerate: bool = True,
+        sia_mineral_tolerance: float = 1.0e-8,
         fail_on_porosity_clipping: bool = False,
         implicit_options: ImplicitOptions | None = None,
+        update_specific_storage: bool = False,
+        update_specific_yield: bool = False,
+        storage_updater: StorageUpdater | None = None,
     ):
         """Initialize a coupled MODFLOW 6 and PhreeqcRM simulator."""
         parameters = {name: value for name, value in locals().items() if name != "self"}
@@ -135,6 +148,7 @@ class mf6pqc:
         self.history = ResultHistory()
         self.backend_factory = self.backend_factory or NativeBackendFactory()
         initialize_phreeqcrm(self)
+        self.chemistry.input_revision = self.phreeqc_rm.definition_revision
         self.k_update_density_prev = self.density.copy()
         self.k_update_viscosity_prev = self.viscosity.copy()
 
@@ -158,6 +172,14 @@ class mf6pqc:
                 setup_mixed_ic(self.phreeqc_rm, self.nxyz, ic_map, ic_map2, fractions)
             elif ic_map2 is None and fractions is None:
                 setup_single_ic(self.phreeqc_rm, self.nxyz, ic_map)
+                if (
+                    "kinetics" in ic_map
+                    and self.phreeqc_rm.definition_revision == self.chemistry.input_revision + 1
+                ):
+                    self.chemistry.kinetics_ids = _condition_indices(
+                        self.nxyz, "kinetics", ic_map["kinetics"]
+                    )
+                    self.chemistry.input_revision = self.phreeqc_rm.definition_revision
             else:
                 raise ConfigurationError(
                     "ic_map2 and fractions must be provided together for mixed mode"
@@ -174,6 +196,10 @@ class mf6pqc:
                     f"size={initial.size}, expected={expected}"
                 )
             self.headings = list(self.phreeqc_rm.GetSelectedOutputHeadings())
+            if self.kinetics_ids is not None and set(ic_map) <= {"solution", "kinetics"}:
+                from mf6pqc.coupling.mineral_input import ensure_mineral_columns
+
+                self.headings = ensure_mineral_columns(self, self.headings)
             if not self.headings:
                 raise CouplingError(
                     "PhreeqcRM selected output has no headings; define SELECTED_OUTPUT/USER_PUNCH"
@@ -309,6 +335,58 @@ class mf6pqc:
             self._run_active = False
             self._coupling_hooks = None
 
+    def coupling_diagnostics(self):
+        """Return compact run statistics, including the actual chemistry path."""
+        if self.last_coupling_method != "SIA":
+            return self.implicit_diagnostics.copy()
+        variants = {d["variant"] for d in self.sia_diagnostics if "variant" in d}
+        summary = dict(
+            variant=next(iter(variants)) if len(variants) == 1 else "mixed",
+            chemistry_calls=sum(d.get("chemistry_calls", 0) for d in self.sia_diagnostics),
+            kinetic_integrations=sum(
+                d.get("kinetic_integrations", 0) for d in self.sia_diagnostics
+            ),
+            mean_iterations=float(np.mean(self.sia_iterations)) if self.sia_iterations else 0.0,
+            max_iterations=max(self.sia_iterations, default=0),
+        )
+        outer = [d for d in self.sia_diagnostics if "density_iterations" in d]
+        if outer:
+            summary.update(
+                density_iterations=sum(d["density_iterations"] for d in outer),
+                max_density_iterations=max(d["density_iterations"] for d in outer),
+                max_density_residual=max(d["density_residual"] for d in outer),
+            )
+        tvd = [d for d in self.sia_diagnostics if "tvd_native_checks" in d]
+        if tvd:
+            summary.update(
+                tvd_native_checks=sum(d["tvd_native_checks"] for d in tvd),
+                tvd_predictions=sum(d["tvd_predictions"] for d in tvd),
+                tvd_iterations=sum(d["tvd_iterations"] for d in tvd),
+                substeps=sum(d["substeps"] for d in tvd),
+                retries=sum(d["retries"] for d in tvd),
+                max_substeps=max(d["substeps"] for d in tvd),
+                min_dt_days=min(d["min_dt_days"] for d in tvd),
+                max_substep_iterations=max(d["max_substep_iterations"] for d in tvd),
+                max_gwt_defect=max(d["max_gwt_defect"] for d in tvd),
+                max_kinetic_residual=max(d["max_kinetic_residual"] for d in tvd),
+                rejected_chemistry_calls=sum(d["rejected_chemistry_calls"] for d in tvd),
+                attempted_sweeps=sum(d["attempted_sweeps"] for d in tvd),
+            )
+        variable = [d for d in self.sia_diagnostics if "dry_cells" in d]
+        if variable:
+            summary.update(
+                min_saturation=min(d["min_saturation"] for d in variable),
+                max_dry_cells=max(d.get("max_dry_cells", d["dry_cells"]) for d in variable),
+                rewetted_cells=sum(d["rewetted_cells"] for d in variable),
+            )
+        operators = [d["transport_groups"] for d in self.sia_diagnostics if "transport_groups" in d]
+        if operators:
+            summary.update(
+                max_transport_groups=max(operators),
+                charge_transport=self.config.sia.charge_transport,
+            )
+        return summary
+
     def save_results(self, filename: str = None) -> None:
         """Save selected outputs and transport properties to disk."""
         from mf6pqc.energy import energy_result_payload
@@ -350,6 +428,7 @@ class mf6pqc:
                 "result_storage": self.result_storage,
             },
             energy_results=energy_result_payload(self),
+            storage_results=dict(self.history.storage_fields()),
         )
 
     def finalize(self) -> None:
@@ -386,6 +465,7 @@ class mf6pqc:
             self._chemistry_finalized = True
         self.phreeqc_rm = None
         self.modflow_api = None
+        self.storage_feedback = None
         self.sim = None
         self.is_setup = False
 
