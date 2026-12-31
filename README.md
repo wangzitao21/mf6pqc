@@ -7,7 +7,10 @@
   <a href="https://pypi.org/project/mf6pqc/"><img src="https://img.shields.io/pypi/v/mf6pqc?color=087e8b" alt="PyPI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-164b68" alt="Python 3.11+" /></a>
   <a href="https://github.com/MODFLOW-ORG/modflow6/releases/tag/6.8.0"><img src="https://img.shields.io/badge/MODFLOW-6.8.0-087e8b" alt="MODFLOW 6.8.0" /></a>
+  <a href="https://pypi.org/project/phreeqcrm/0.0.17/"><img src="https://img.shields.io/badge/PhreeqcRM-0.0.17-164b68" alt="PhreeqcRM 0.0.17" /></a>
+  <a href="https://github.com/wangzitao21/mf6pqc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/wangzitao21/mf6pqc/ci.yml?branch=main&amp;label=CI" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-d69b39" alt="GPL 3.0" /></a>
+  <a href="https://doi.org/10.5281/zenodo.22788504"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.22788504-087e8b" alt="Zenodo DOI" /></a>
 </p>
 
 <p align="center">
