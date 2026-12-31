@@ -3,6 +3,7 @@
 /bin/
 /.release-checks/
 /.vscode/
+/.github/assets/mf6pqc-logo-lossless.png
 
 # Python environments and caches
 .venv*/

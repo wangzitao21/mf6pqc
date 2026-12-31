@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/mf6pqc-logo.png" width="100%" alt="mf6pqc" />
+  <img src=".github/assets/mf6pqc-logo.webp" width="100%" alt="mf6pqc" />
 </p>
 <p align="center">A modular MODFLOW 6–PhreeqcRM framework for variable-density reactive transport with evolving porosity and hydraulic conductivity</p>
 
